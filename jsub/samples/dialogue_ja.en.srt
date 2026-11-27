@@ -1,0 +1,52 @@
+1
+00:00:00,000 --> 00:00:02,740
+Hey, are you free tomorrow Saturday?
+
+2
+00:00:02,880 --> 00:00:05,380
+Hmm, I don't have any plans.
+
+3
+00:00:05,540 --> 00:00:06,840
+What's up?
+
+4
+00:00:07,600 --> 00:00:11,280
+I want to try a new ramen shop.
+
+5
+00:00:11,480 --> 00:00:12,410
+That's great.
+
+6
+00:00:12,460 --> 00:00:14,160
+Is it near the station?
+
+7
+00:00:15,340 --> 00:00:18,360
+Yeah, it opens at 11.
+
+8
+00:00:18,520 --> 00:00:21,980
+Then let's meet at the station at 12.
+
+9
+00:00:22,940 --> 00:00:23,770
+Got it.
+
+10
+00:00:23,820 --> 00:00:25,600
+What if it rains?
+
+11
+00:00:25,940 --> 00:00:28,860
+Just bring an umbrella then.
+
+12
+00:00:30,000 --> 00:00:33,020
+- Definitely, I'm looking forward to it.
+- Me too.
+
+13
+00:00:33,420 --> 00:00:35,920
+Well, see you tomorrow.

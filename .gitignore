@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+
+# Build outputs (앱 번들, 엔진 등)
+build/
+dist/
+*.app/
+
+# Python
+__pycache__/
+*.py[oc]
+*.egg-info
+.venv/
+
+# 대용량 미디어 / 모델 (샘플 영상·음성은 저장소에 넣지 않음)
+*.webm
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+*.m4a
+models/

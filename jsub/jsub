@@ -1,0 +1,4 @@
+#!/bin/zsh
+# jsub 실행 래퍼: 어디서든 `jsub 영상.mp4` 로 실행
+DIR="${0:A:h}"
+exec uv run --offline --project "$DIR" python "$DIR/jsub.py" "$@"

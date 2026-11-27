@@ -1,0 +1,27 @@
+1
+00:00:00,000 --> 00:00:00,990
+Hello
+
+2
+00:00:01,040 --> 00:00:04,590
+Today, I'll talk about
+the weather in Tokyo
+
+3
+00:00:04,640 --> 00:00:09,070
+It rained from the morning,
+but it's clearing up now
+
+4
+00:00:09,120 --> 00:00:13,390
+Tomorrow, temperatures are expected
+to rise to around 25 degrees
+
+5
+00:00:13,440 --> 00:00:17,780
+When you go out, please don't
+forget your hat and water
+
+6
+00:00:17,960 --> 00:00:20,580
+Well, see you again next week
