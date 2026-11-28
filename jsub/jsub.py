@@ -154,7 +154,7 @@ def resolve_model(name: str) -> Path:
 
 # 구두점이 들어간 예문을 힌트로 주면 Whisper가 같은 문체(、。？)로 받아 적는다
 PUNCT_PROMPT = {
-    "ja": os.environ.get("JSUB_PUNCT_PROMPT", "以下、音声の書き起こし。読点、句点、疑問符（？）を使う。"),
+    "ja": os.environ.get("JSUB_PUNCT_PROMPT", "日本語の会話。読点と句点、疑問符を使う。"),
 }
 
 
@@ -163,6 +163,11 @@ def whisper_prompt(lang: str, prompt: str | None) -> str | None:
     parts = [f"{prompt}。" if prompt and not prompt.endswith("。") else (prompt or ""),
              PUNCT_PROMPT.get(lang, "")]
     return "".join(x for x in parts if x) or None
+
+
+# 실패 구간 재시도 온도. 기본값(0~1.0, 6단계)은 말 없는 소리(신음·음악)에서 재시도가 많아
+# 힌트를 넣으면 인식이 2배 넘게 느려진다. 재시도를 2번으로 줄인다.
+ASR_TEMPS = tuple(float(x) for x in os.environ.get("JSUB_ASR_TEMPS", "0,0.4,0.8").split(","))
 
 
 def transcribe(audio, model: Path, lang: str, prompt: str | None, verbose: bool) -> dict:
@@ -192,6 +197,7 @@ def transcribe(audio, model: Path, lang: str, prompt: str | None, verbose: bool)
         task="transcribe",
         word_timestamps=True,
         condition_on_previous_text=False,     # 반복 루프 헛자막 억제
+        temperature=ASR_TEMPS,
         hallucination_silence_threshold=2.0,  # 긴 무음 구간의 헛자막 억제
         no_speech_threshold=0.6,
         initial_prompt=prompt,

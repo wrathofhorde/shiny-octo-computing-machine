@@ -336,16 +336,17 @@ final class SubtitleModel: ObservableObject {
 
     /// 진행률 배분: (1차 인식 → [문서 분석 → 2차 인식 → 교정]) → 번역 언어별 구간
     private func overall(stage: String, p: Double, langs: [String], pass2: Bool) -> Double {
-        let asrEnd = langs.isEmpty ? 1.0 : (stageAnalyze ? 0.42 : 0.45)
+        // 긴 영상(1~2시간)에서 측정한 단계별 소요 시간에 맞춘 비율. 인식이 가장 오래 걸린다.
+        let asrEnd = langs.isEmpty ? 1.0 : (stageAnalyze ? 0.55 : 0.45)
         if stageAnalyze {
             let s = asrEnd  // 원문 쪽 전체 구간을 비율로 나눔
             switch stage {
             case "extract": return 0.01
-            case "asr": return pass2 ? s * (0.57 + 0.19 * p) : 0.02 + (s * 0.33 - 0.02) * p
-            case "speakers": return s * (0.33 + 0.07 * p)
-            case "load_mt": return s * 0.42
-            case "analyze": return s * (0.42 + 0.15 * p)
-            case "correct": return s * (0.76 + 0.24 * p)
+            case "asr": return pass2 ? s * (0.45 + 0.37 * p) : 0.02 + (s * 0.36 - 0.02) * p
+            case "speakers": return s * (0.36 + 0.05 * p)
+            case "load_mt": return s * 0.41
+            case "analyze": return s * (0.41 + 0.04 * p)
+            case "correct": return s * (0.82 + 0.18 * p)
             default: break
             }
         } else {
