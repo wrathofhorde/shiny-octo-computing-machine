@@ -76,6 +76,7 @@ struct SubItem: Identifiable {
     var outputLangs: [String] = []
     var startedAt: Date?
     var elapsed: Double = 0
+    var analyzed = false   // 문서 분석을 지나면 다음 "asr"은 2차 인식
 }
 
 final class TextBuffer: @unchecked Sendable {
@@ -106,6 +107,10 @@ final class SubtitleModel: ObservableObject {
     }
     @Published var speakers = UserDefaults.standard.object(forKey: "speakers") as? Bool ?? true {
         didSet { UserDefaults.standard.set(speakers, forKey: "speakers") }
+    }
+    /// 정밀 모드: 번역 모델로 문서 분석 → 이름·용어 힌트로 2차 인식 → 같은 소리 오류 교정 → 번역 검수
+    @Published var precise = UserDefaults.standard.object(forKey: "precise") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(precise, forKey: "precise") }
     }
     /// CPU 사용 상한 (전체 코어 대비 %)
     @Published var cpuLimit = UserDefaults.standard.object(forKey: "cpuLimit") as? Int ?? 50 {
@@ -291,12 +296,17 @@ final class SubtitleModel: ObservableObject {
         items[i0].outputs = []
         items[i0].outputLangs = []
         items[i0].startedAt = Date()
+        items[i0].analyzed = false
 
         var args = [scriptURL.path, items[i0].url.path, "--lang", speechLang.rawValue,
                     "--format", format.rawValue, "--progress"]
         if !langs.isEmpty { args += ["--translate", langs.joined(separator: ",")] }
         if !(speakers && hasDiarModel) { args += ["--speakers", "-1"] }
         args += ["--cpu", String(cpuLimit)]
+        let analyze = precise && hasMTModel
+        if analyze && langs.isEmpty { args.append("--fix-source") }
+        if !analyze { args += ["--no-analyze", "--no-review"] }
+        stageAnalyze = analyze
 
         let (code, err) = await run(args, langs: langs, id: id)
         currentProcess = nil
@@ -322,13 +332,32 @@ final class SubtitleModel: ObservableObject {
     }
 
     /// 진행률 배분: 음성 인식 구간 + 번역 언어별 구간
-    private func overall(stage: String, p: Double, langs: [String]) -> Double {
-        let asrEnd = langs.isEmpty ? 1.0 : 0.45
+    private var stageAnalyze = false
+
+    /// 진행률 배분: (1차 인식 → [문서 분석 → 2차 인식 → 교정]) → 번역 언어별 구간
+    private func overall(stage: String, p: Double, langs: [String], pass2: Bool) -> Double {
+        let asrEnd = langs.isEmpty ? 1.0 : (stageAnalyze ? 0.42 : 0.45)
+        if stageAnalyze {
+            let s = asrEnd  // 원문 쪽 전체 구간을 비율로 나눔
+            switch stage {
+            case "extract": return 0.01
+            case "asr": return pass2 ? s * (0.57 + 0.19 * p) : 0.02 + (s * 0.33 - 0.02) * p
+            case "speakers": return s * (0.33 + 0.07 * p)
+            case "load_mt": return s * 0.42
+            case "analyze": return s * (0.42 + 0.15 * p)
+            case "correct": return s * (0.76 + 0.24 * p)
+            default: break
+            }
+        } else {
+            switch stage {
+            case "extract": return 0.01
+            case "asr": return 0.02 + (asrEnd * 0.88 - 0.02) * p
+            case "speakers": return asrEnd * 0.88 + asrEnd * 0.12 * p
+            case "load_mt": return asrEnd
+            default: break
+            }
+        }
         switch stage {
-        case "extract": return 0.01
-        case "asr": return 0.02 + (asrEnd * 0.88 - 0.02) * p
-        case "speakers": return asrEnd * 0.88 + asrEnd * 0.12 * p
-        case "load_mt": return asrEnd
         default:
             if stage.hasPrefix("translate:"), let k = langs.firstIndex(of: String(stage.dropFirst(10))) {
                 let share = (1 - asrEnd) / Double(langs.count)
@@ -338,10 +367,12 @@ final class SubtitleModel: ObservableObject {
         }
     }
 
-    private func stageLabel(_ stage: String) -> String {
+    private func stageLabel(_ stage: String, pass2: Bool = false) -> String {
         switch stage {
         case "extract": return "음성 추출 중…"
-        case "asr": return "음성 인식 중…"
+        case "asr": return pass2 ? "이름·용어 반영해 다시 인식 중…" : "음성 인식 중…"
+        case "analyze": return "내용 분석 중…"
+        case "correct": return "인식 오류 교정 중…"
         case "speakers": return "화자 구분 중…"
         case "load_mt": return "번역 모델 불러오는 중…"
         default:
@@ -359,8 +390,9 @@ final class SubtitleModel: ObservableObject {
         if let d = obj["duration"] as? Double, d > 0, items[i].duration == 0 { items[i].duration = d }
         if let stage = obj["stage"] as? String {
             let p = (obj["p"] as? Double) ?? Double(obj["p"] as? Int ?? 0)
-            items[i].stage = stageLabel(stage)
-            let v = overall(stage: stage, p: p, langs: langs)
+            if stage == "analyze" { items[i].analyzed = true }
+            items[i].stage = stageLabel(stage, pass2: items[i].analyzed)
+            let v = overall(stage: stage, p: p, langs: langs, pass2: items[i].analyzed)
             if v > items[i].progress { items[i].progress = v }
         }
         if let out = obj["out"] as? String {
@@ -613,6 +645,12 @@ struct ContentView: View {
                 }
                 .labelsHidden()
                 .fixedSize()
+
+                Toggle("정밀", isOn: $vm.precise)
+                    .disabled(!vm.hasMTModel)
+                    .help(vm.hasMTModel
+                          ? "번역 모델로 내용을 분석해 이름·용어를 찾아 다시 인식하고, 소리가 같은 인식 오류(展示→点字 등)를 고치며, 번역을 한 번 더 검수합니다. 품질이 좋아지는 대신 2~3배 느려집니다"
+                          : "번역 모델(\(mtModel))이 없어 사용할 수 없습니다")
 
                 Picker("CPU", selection: $vm.cpuLimit) {
                     ForEach([25, 50, 75, 100], id: \.self) { Text("\($0)%").tag($0) }

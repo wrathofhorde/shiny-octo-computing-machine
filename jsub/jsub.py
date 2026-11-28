@@ -64,6 +64,7 @@ DASH = "- "  # 한 자막에 두 사람 대사가 있을 때 각 줄 앞에 붙�
 
 PROGRESS = False
 CPU_THREADS = 1  # main()에서 --cpu 비율로 정함
+GPU_PERCENT = 100  # main()에서 --gpu 로 정함
 
 
 def limit_cpu(percent: int) -> int:
@@ -84,10 +85,13 @@ def emit(**kw) -> None:
 class _ProgressBar:
     """mlx_whisper 내부 tqdm 대체: 인식 진행률을 emit."""
     def __init__(self, total=0, **_):
+        from translate import Throttle
         self.total, self.n, self._last = total or 1, 0, -1.0
+        self.throttle = Throttle(GPU_PERCENT)  # 구간마다 쉬어 GPU 사용 억제
 
     def update(self, k):
         self.n += k
+        self.throttle.tick()
         p = round(min(1.0, self.n / self.total), 3)
         if p - self._last >= 0.01:
             self._last = p
@@ -148,13 +152,39 @@ def resolve_model(name: str) -> Path:
                        f"있는 모델: {', '.join(avail) or '없음'})")
 
 
+# 구두점이 들어간 예문을 힌트로 주면 Whisper가 같은 문체(、。？)로 받아 적는다
+PUNCT_PROMPT = {
+    "ja": os.environ.get("JSUB_PUNCT_PROMPT", "以下、音声の書き起こし。読点、句点、疑問符（？）を使う。"),
+}
+
+
+def whisper_prompt(lang: str, prompt: str | None) -> str | None:
+    # 이름·용어 힌트를 앞에, 구두점 예문을 뒤에 (Whisper는 프롬프트 끝의 문체를 따라 씀)
+    parts = [f"{prompt}。" if prompt and not prompt.endswith("。") else (prompt or ""),
+             PUNCT_PROMPT.get(lang, "")]
+    return "".join(x for x in parts if x) or None
+
+
 def transcribe(audio, model: Path, lang: str, prompt: str | None, verbose: bool) -> dict:
     import types
 
     import mlx_whisper  # 무거운 import는 필요할 때만
 
+    tm = sys.modules["mlx_whisper.transcribe"]
     if PROGRESS:
-        sys.modules["mlx_whisper.transcribe"].tqdm = types.SimpleNamespace(tqdm=_ProgressBar)
+        tm.tqdm = types.SimpleNamespace(tqdm=_ProgressBar)
+    # condition_on_previous_text=False면 mlx_whisper는 initial_prompt를 첫 30초 구간에만 쓴다.
+    # 힌트(구두점 문체·이름)가 영상 끝까지 적용되도록, 앞 문맥이 비어 있는 구간마다 다시 넣는다.
+    if prompt and not hasattr(tm, "_jsub_orig_options"):
+        tm._jsub_orig_options = tm.DecodingOptions
+    if hasattr(tm, "_jsub_orig_options"):
+        orig = tm._jsub_orig_options
+
+        def options(**kw):
+            if prompt and not kw.get("prompt"):
+                kw["prompt"] = prompt
+            return orig(**kw)
+        tm.DecodingOptions = options
     return mlx_whisper.transcribe(
         audio,
         path_or_hf_repo=str(model),
@@ -590,6 +620,7 @@ def process(src: Path, args, model: Path | None) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     stem = base_stem(src, args.lang)
     t0 = time.time()
+    notes = None
 
     if src.suffix.lower() == ".srt":
         # 이미 있는 자막을 번역만 (일본어 자막을 손으로 고친 뒤 재번역할 때)
@@ -601,40 +632,77 @@ def process(src: Path, args, model: Path | None) -> None:
         print(f"▶ {src.name}  ({dur/60:.1f}분)")
         emit(stage="extract", p=0, duration=dur)
         audio = load_audio(src)
-        emit(stage="asr", p=0)
-        result = transcribe(audio, model, args.lang, args.prompt, args.verbose)
-        words = collect_words(result, args.lang)
-        if args.speakers >= 0 and words:
-            if diarization_models():
-                emit(stage="speakers", p=0)
-                t1 = time.time()
-                n = assign_speakers(words, diarize(audio, args.speakers))
-                print(f"  화자 {n}명 ({time.time() - t1:.1f}초)")
-            else:
-                print("  (화자 구분 모델이 없어 건너뜀)")
-        cues = finalize(build_cues(words, args.max_chars, args.max_lines,
-                                   args.max_dur, args.gap, args.min_chars), args)
-        write_all(cues, outdir, stem, args.lang, args.format)
-        if args.json:
-            (outdir / f"{stem}.{args.lang}.raw.json").write_text(
-                json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+        segs = None  # 화자 구간 (2차 인식 때 재사용)
+
+        def recognize(prompt: str | None):
+            nonlocal segs
+            emit(stage="asr", p=0)
+            result = transcribe(audio, model, args.lang, whisper_prompt(args.lang, prompt),
+                                args.verbose)
+            words = collect_words(result, args.lang)
+            if args.speakers >= 0 and words:
+                if segs is None and diarization_models():
+                    emit(stage="speakers", p=0)
+                    t1 = time.time()
+                    segs = diarize(audio, args.speakers)
+                    print(f"  화자 구분 ({time.time() - t1:.1f}초)")
+                if segs:
+                    print(f"  화자 {assign_speakers(words, segs)}명")
+            cues = finalize(build_cues(words, args.max_chars, args.max_lines,
+                                       args.max_dur, args.gap, args.min_chars), args)
+            return result, cues
+
+        result, cues = recognize(args.prompt)
         el = time.time() - t0
         speed = f", 실시간 대비 {dur/el:.1f}배" if el > 0 and dur else ""
         print(f"  자막 {len(cues)}개, 인식 {el:.1f}초{speed}")
 
-    if args.translate:
-        translate_cues(cues, outdir, stem, args)
+        if use_llm(args) and not args.no_analyze and cues:
+            # 1차 결과로 문서 분석 → 찾은 이름·용어를 힌트로 2차 인식
+            notes = get_translator(args).analyze(
+                cue_texts(cues), args.lang, args.prompt,
+                progress=lambda p: emit(stage="analyze", p=round(p, 3)))
+            hint = _translator.hint_for_asr(notes, cue_texts(cues))
+            if hint and not args.no_rescan:
+                print(f"  2차 인식 (힌트: {hint})")
+                t1 = time.time()
+                result, cues = recognize(" ".join(x for x in (args.prompt, hint) if x))
+                print(f"  자막 {len(cues)}개, 2차 인식 {time.time() - t1:.1f}초")
+        else:
+            write_all(cues, outdir, stem, args.lang, args.format)
+        if args.json:
+            (outdir / f"{stem}.{args.lang}.raw.json").write_text(
+                json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    if use_llm(args):
+        translate_cues(cues, outdir, stem, args, notes)
 
 
-def translate_cues(cues: list[Cue], outdir: Path, stem: str, args) -> None:
+def use_llm(args) -> bool:
+    """번역하거나 원문 교정을 요청하면 LLM 단계(문서 분석·교정)를 거친다."""
+    return bool(args.translate) or (args.fix_source and not args.no_analyze)
+
+
+def cue_texts(cues: list[Cue]) -> list[str]:
+    return [t for c in cues for t in (c.parts or [c.text])]
+
+
+def get_translator(args):
     global _translator
-    from translate import Item, LINE_WIDTH, Translator, wrap_spaced
+    from translate import Translator
 
     if _translator is None:
         mt = resolve_model(args.mt_model)
         print(f"  번역 모델 로드: {mt.name} (오프라인)")
         emit(stage="load_mt", p=0)
-        _translator = Translator(mt)
+        _translator = Translator(mt, gpu=args.gpu)
+    return _translator
+
+
+def translate_cues(cues: list[Cue], outdir: Path, stem: str, args, notes=None) -> None:
+    from translate import Item, LINE_WIDTH, wrap_spaced
+
+    get_translator(args)
     glossary = load_dict(args.glossary)
     # 두 사람 대사가 든 자막은 화자별 문장을 따로 번역한 뒤 다시 합침
     items, owner = [], []
@@ -642,21 +710,43 @@ def translate_cues(cues: list[Cue], outdir: Path, stem: str, args) -> None:
         for t in (c.parts or [c.text]):
             items.append(Item(c.start, c.end, t))
             owner.append(k)
-    for dst in [x.strip() for x in args.translate.split(",") if x.strip()]:
+
+    def regroup(texts: list[str]) -> list[list[str]]:
+        per: list[list[str]] = [[] for _ in cues]
+        for k, t in zip(owner, texts):
+            per[k].append(t.strip())
+        return per
+
+    # 1) 문서 분석(1차 인식 때 했으면 재사용) → 소리가 같은 인식 오류만 원문에서 교정
+    if not args.no_analyze:
+        if notes is None:
+            emit(stage="analyze", p=0)
+            notes = _translator.analyze([i.text for i in items], args.lang, args.prompt,
+                                        progress=lambda p: emit(stage="analyze", p=round(p, 3)))
+        emit(stage="correct", p=0)
+        fixed = _translator.correct([i.text for i in items], args.lang, notes,
+                                    progress=lambda p: emit(stage="correct", p=round(p, 3)))
+        for it, t in zip(items, fixed):
+            it.text = t
+        cues = [Cue(c.start, c.end, dash_text(ts), parts=ts) if c.parts
+                else Cue(c.start, c.end, wrap_lines(ts[0], args.max_chars, args.max_lines))
+                for c, ts in zip(cues, regroup(fixed))]
+    if args.translate or not args.no_analyze:
+        write_all(cues, outdir, stem, args.lang, args.format)  # (교정된) 원문 자막
+
+    # 2) 넓은 문맥으로 번역 초안 → 3) 원문과 대조해 검수
+    for dst in [x.strip() for x in (args.translate or "").split(",") if x.strip()]:
         if dst == args.lang:
             continue
         t0 = time.time()
         emit(stage=f"translate:{dst}", p=0)
         texts = _translator.translate(
-            items, args.lang, dst, args.prompt, glossary,
-            progress=lambda d, n, dst=dst: emit(stage=f"translate:{dst}", p=round(d / n, 3)))
+            items, args.lang, dst, args.prompt, glossary, notes=notes, review=not args.no_review,
+            progress=lambda p, dst=dst: emit(stage=f"translate:{dst}", p=round(p, 3)))
         width = LINE_WIDTH.get(dst, 21)
-        per: list[list[str]] = [[] for _ in cues]
-        for k, t in zip(owner, texts):
-            per[k].append(t.strip())
         tcues = [Cue(c.start, c.end, dash_text(ts), parts=ts) if c.parts
                  else Cue(c.start, c.end, wrap_spaced(ts[0], width, disp_len))
-                 for c, ts in zip(cues, per)]
+                 for c, ts in zip(cues, regroup(texts))]
         write_all(tcues, outdir, stem, dst, args.format)
         print(f"  번역 {dst}: {time.time() - t0:.1f}초")
 
@@ -673,6 +763,14 @@ def main() -> None:
     ap.add_argument("--translate", "-t", help="번역 자막도 생성 (예: en,ko)")
     ap.add_argument("--mt-model", default=DEFAULT_MT_MODEL, help="번역용 LLM (models/ 아래)")
     ap.add_argument("--glossary", help="번역 용어집 (한 줄에 '원어=번역어')")
+    ap.add_argument("--fix-source", action="store_true",
+                    help="번역 없이도 문서 분석·2차 인식·원문 교정을 함 (번역할 때는 항상 함)")
+    ap.add_argument("--no-analyze", action="store_true",
+                    help="번역 전 문서 분석·원문 교정 단계 건너뛰기 (빠르지만 품질 낮음)")
+    ap.add_argument("--no-rescan", action="store_true",
+                    help="문서 분석으로 찾은 이름·용어를 힌트로 다시 인식하는 단계 건너뛰기")
+    ap.add_argument("--no-review", action="store_true",
+                    help="번역 검수 단계 건너뛰기 (약 2배 빠르지만 품질 낮음)")
     ap.add_argument("--max-chars", type=int, default=20, help="한 줄 최대 글자수 (기본 20)")
     ap.add_argument("--max-lines", type=int, default=2, help="자막당 최대 줄 수 (기본 2)")
     ap.add_argument("--max-dur", type=float, default=7.0, help="자막 하나 최대 길이(초)")
@@ -686,13 +784,17 @@ def main() -> None:
                          "짧은 대화는 「- 」로 한 자막에 표시")
     ap.add_argument("--cpu", type=int, default=50,
                     help="CPU 사용 상한 (전체 코어 대비 %%, 기본 50)")
+    ap.add_argument("--gpu", type=int, default=100,
+                    help="GPU 사용 비율 (%%, 기본 100). 50이면 일한 만큼 쉬어 GPU 점유를 절반으로 "
+                         "줄임 → 다른 앱이 부드러워지는 대신 시간이 더 걸림")
     ap.add_argument("--keep-period", action="store_true", help="문장 끝 「。」 유지")
     ap.add_argument("--json", action="store_true", help="원본 인식 결과 JSON도 저장")
     ap.add_argument("--progress", action="store_true", help="앱 연동용 진행률(JSON 줄) 출력")
     ap.add_argument("-v", "--verbose", action="store_true", help="인식 중 텍스트 출력")
     args = ap.parse_args()
-    global PROGRESS, CPU_THREADS
+    global PROGRESS, CPU_THREADS, GPU_PERCENT
     PROGRESS = args.progress
+    GPU_PERCENT = args.gpu
     CPU_THREADS = limit_cpu(args.cpu)
 
     for f in args.format.split(","):
@@ -702,7 +804,7 @@ def main() -> None:
     for p in map(Path, args.inputs):
         if p.is_dir():
             files += sorted(x for x in p.iterdir() if x.suffix.lower() in MEDIA_EXTS)
-        elif p.suffix.lower() == ".srt" and not args.translate:
+        elif p.suffix.lower() == ".srt" and not (args.translate or args.fix_source):
             print(f"! .srt 입력은 --translate 와 함께 사용하세요: {p}", file=sys.stderr)
         elif p.exists():
             files.append(p)

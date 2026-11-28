@@ -44,7 +44,7 @@ if [[ ! -f "$ENGINE_CACHE/.lock-$LOCK_SUM" ]]; then
 fi
 mkdir -p "$APP/Contents/Resources/engine/jsub"
 cp -R "$ENGINE_CACHE/python" "$APP/Contents/Resources/engine/python"
-cp "$JSUB_DIR/jsub.py" "$JSUB_DIR/translate.py" "$APP/Contents/Resources/engine/jsub/"
+cp "$JSUB_DIR/jsub.py" "$JSUB_DIR/translate.py" "$JSUB_DIR/reading.py" "$APP/Contents/Resources/engine/jsub/"
 
 # 앱 아이콘: macOS 26 형식(.icon)을 actool로 컴파일 → Assets.car + 구형용 AppIcon.icns
 [[ -f Icon/AppIcon.icon/Assets/glyph.png ]] || swift Icon/make_icon.swift glyph Icon/AppIcon.icon/Assets/glyph.png
