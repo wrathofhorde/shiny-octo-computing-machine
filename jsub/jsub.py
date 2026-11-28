@@ -269,10 +269,62 @@ def diarize(audio, num_speakers: int = 0) -> list[tuple[float, float, int]]:
         return 0
 
     r = sd.process(audio, callback=cb).sort_by_start_time()
-    return [(s.start, s.end, s.speaker) for s in r]
+    segs = [(s.start, s.end, s.speaker) for s in r]
+    if num_speakers <= 0:
+        segs = merge_minor_speakers(audio, segs, emb, threads)
+    return segs
 
 
-DIAR_THRESHOLD = 0.5
+# 군집 거리 기준. 0.5에서는 한 사람의 목소리가 감정·속삭임·신음에 따라 여러 명으로 쪼개졌다
+# (20분 구간에서 35명). 0.85는 TTS 남녀 대화는 여전히 둘로 나누고 한 명 나레이션은 한 명으로 둔다.
+DIAR_THRESHOLD = 0.85
+# 전체 말소리 중 이 비율보다 적게 말한 화자는 진짜 화자가 아니라 쪼개진 조각으로 보고
+# 목소리가 가장 비슷한 주요 화자에 합친다.
+DIAR_MINOR_SHARE = 0.15
+
+
+def merge_minor_speakers(audio, segs, emb_model, threads):
+    import numpy as np
+    import sherpa_onnx as so
+
+    dur: dict[int, float] = {}
+    for a, b, k in segs:
+        dur[k] = dur.get(k, 0.0) + b - a
+    total = sum(dur.values()) or 1.0
+    major = {k for k, d in dur.items() if d / total >= DIAR_MINOR_SHARE}
+    if not major:
+        major = {max(dur, key=dur.get)}
+    if len(major) == len(dur):
+        return segs
+    ext = so.SpeakerEmbeddingExtractor(
+        so.SpeakerEmbeddingExtractorConfig(model=str(emb_model), num_threads=threads))
+
+    def embed(a, b):
+        x = audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)]
+        if len(x) < SAMPLE_RATE // 2:
+            return None
+        st = ext.create_stream()
+        st.accept_waveform(SAMPLE_RATE, x)
+        st.input_finished()
+        v = np.array(ext.compute(st))
+        return v / (np.linalg.norm(v) or 1.0)
+
+    sums: dict[int, "np.ndarray"] = {}
+    for a, b, k in segs:
+        v = embed(a, b)
+        if v is not None:
+            sums[k] = sums.get(k, 0) + v * (b - a)
+    cent = {k: v / (np.linalg.norm(v) or 1.0) for k, v in sums.items()}
+    majors = [k for k in major if k in cent] or sorted(major)
+    remap = {}
+    for k in dur:
+        if k in major:
+            continue
+        if k in cent and all(m in cent for m in majors):
+            remap[k] = max(majors, key=lambda m: float(cent[k] @ cent[m]))
+        else:
+            remap[k] = max(majors, key=dur.get)
+    return [(a, b, remap.get(k, k)) for a, b, k in segs]
 
 
 def assign_speakers(words: list[Word], segs: list[tuple[float, float, int]]) -> int:

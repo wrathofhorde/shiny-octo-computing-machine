@@ -127,7 +127,7 @@ class Translator:
                 progress=None) -> list[str]:
         """찾은 인식 오류를 원문에서 고친다 (소리가 같은 교정만 받아들임)."""
         fixed = [t.replace("\n", "") for t in texts]
-        if not notes.errors:
+        if not notes.errors and not notes.terms:
             return fixed
         t0 = time.time()
         n = 0
@@ -136,6 +136,8 @@ class Translator:
             if progress:
                 progress(min(1.0, (s + FIX_BATCH) / len(fixed)))
         n += apply_errors(fixed, notes.errors)
+        if src == "ja":
+            n += apply_errors(fixed, term_variants(fixed, notes.terms))
         log(f"  원문 교정: {n}곳 수정 ({time.time() - t0:.0f}s)")
         return fixed
 
@@ -481,6 +483,29 @@ def apply_errors(texts: list[str], errors: list[tuple[str, str]]) -> int:
                 i = j + len(a)
             texts[k] = "".join(out) + t[i:]
     return n
+
+
+def term_variants(texts: list[str], terms: list[str]) -> list[tuple[str, str]]:
+    """같은 영상 안에서 한 번이라도 바르게 인식된 용어(点字ブロック)와 소리가 같은데 표기만 다른 곳
+    (展示ブロック)을 찾는다. 용어가 실제로 들린 적이 있어야 하고, 글자 절반 이상이 같아야 한다."""
+    body = "".join(texts)
+    found: list[tuple[str, str]] = []
+    for term in terms:
+        L = len(term)
+        if L < 3 or term not in body or not _KANJI_CH.search(term):
+            continue
+        seen = set()
+        for t in texts:
+            for i in range(len(t) - L + 1):
+                w = t[i:i + L]
+                if w == term or w in seen:
+                    continue
+                if sum(a == b for a, b in zip(w, term)) * 2 < L or not _KANJI_CH.search(w):
+                    continue
+                seen.add(w)
+                if same_sound_edit(w, term):
+                    found.append((w, term))
+    return found
 
 
 def _numbered(out: str) -> dict[int, str]:
