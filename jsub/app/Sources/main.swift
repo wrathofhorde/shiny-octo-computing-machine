@@ -77,6 +77,25 @@ struct SubItem: Identifiable {
     var startedAt: Date?
     var elapsed: Double = 0
     var analyzed = false   // 문서 분석을 지나면 다음 "asr"은 2차 인식
+    var stageKey = ""                         // 시간 측정 중인 단계
+    var stageStart: Date?
+    var stageTimes: [(String, Double)] = []   // 단계별 소요 시간 (순서대로)
+
+    mutating func enterStage(_ key: String, at now: Date = Date()) {
+        if key == stageKey { return }
+        closeStage(at: now)
+        stageKey = key
+        stageStart = now
+    }
+
+    mutating func closeStage(at now: Date = Date()) {
+        guard !stageKey.isEmpty, let t0 = stageStart else { return }
+        let dt = now.timeIntervalSince(t0)
+        if let k = stageTimes.firstIndex(where: { $0.0 == stageKey }) { stageTimes[k].1 += dt }
+        else { stageTimes.append((stageKey, dt)) }
+        stageKey = ""
+        stageStart = nil
+    }
 }
 
 final class TextBuffer: @unchecked Sendable {
@@ -297,6 +316,9 @@ final class SubtitleModel: ObservableObject {
         items[i0].outputLangs = []
         items[i0].startedAt = Date()
         items[i0].analyzed = false
+        items[i0].stageKey = ""
+        items[i0].stageStart = nil
+        items[i0].stageTimes = []
 
         var args = [scriptURL.path, items[i0].url.path, "--lang", speechLang.rawValue,
                     "--format", format.rawValue, "--progress"]
@@ -313,6 +335,7 @@ final class SubtitleModel: ObservableObject {
 
         guard let i = index(id) else { return }
         items[i].elapsed = Date().timeIntervalSince(items[i].startedAt ?? Date())
+        items[i].closeStage()
         if cancelRequested {
             items[i].status = .cancelled
             items[i].progress = 0
@@ -384,6 +407,20 @@ final class SubtitleModel: ObservableObject {
         }
     }
 
+    /// 완료 후 표시할 단계별 소요 시간의 이름 (모델 불러오기는 분석에 포함)
+    private func timingName(_ stage: String, pass2: Bool) -> String {
+        switch stage {
+        case "extract": return "음성 추출"
+        case "asr": return pass2 ? "2차 인식" : "음성 인식"
+        case "speakers": return "화자 구분"
+        case "load_mt", "analyze": return "내용 분석"
+        case "correct": return "교정"
+        default:
+            if stage.hasPrefix("translate:") { return "\(langNames[String(stage.dropFirst(10))] ?? stage) 번역" }
+            return stage
+        }
+    }
+
     private func handle(line: Substring, langs: [String], id: UUID) {
         guard line.hasPrefix("@@ "),
               let obj = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(3).utf8)) as? [String: Any],
@@ -392,6 +429,7 @@ final class SubtitleModel: ObservableObject {
         if let stage = obj["stage"] as? String {
             let p = (obj["p"] as? Double) ?? Double(obj["p"] as? Int ?? 0)
             if stage == "analyze" { items[i].analyzed = true }
+            items[i].enterStage(timingName(stage, pass2: items[i].analyzed))
             items[i].stage = stageLabel(stage, pass2: items[i].analyzed)
             let v = overall(stage: stage, p: p, langs: langs, pass2: items[i].analyzed)
             if v > items[i].progress { items[i].progress = v }
@@ -494,6 +532,13 @@ struct ItemRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
+                if item.status == .done, !timing.isEmpty {
+                    Text(timing)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
                 ProgressView(value: item.status == .done ? 1 : item.progress)
                     .progressViewStyle(.linear)
                     .tint(tint)
@@ -536,10 +581,19 @@ struct ItemRow: View {
         switch item.status {
         case .waiting: return "대기"
         case .running: return "\(Int(item.progress * 100))%"
-        case .done: return "완료 · \(formatDuration(item.elapsed)) 소요"
+        case .done:
+            let ratio = item.duration > 0 ? String(format: " (영상의 %.2f배)", item.elapsed / item.duration) : ""
+            return "완료 · \(formatDuration(item.elapsed)) 소요" + ratio
         case .cancelled: return "취소됨"
         case .failed: return "실패"
         }
+    }
+
+    /// 단계별 소요 시간: "음성 인식 27:48 · 화자 구분 04:48 · …" (1초 미만 단계는 생략)
+    private var timing: String {
+        item.stageTimes.filter { $0.1 >= 1 }
+            .map { "\($0.0) \(formatDuration($0.1))" }
+            .joined(separator: " · ")
     }
 
     private var detail: String {
