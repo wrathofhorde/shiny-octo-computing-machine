@@ -432,7 +432,9 @@ final class SubtitleModel: ObservableObject {
             items[i].enterStage(timingName(stage, pass2: items[i].analyzed))
             items[i].stage = stageLabel(stage, pass2: items[i].analyzed)
             let v = overall(stage: stage, p: p, langs: langs, pass2: items[i].analyzed)
-            if v > items[i].progress { items[i].progress = v }
+            // 100%는 엔진이 끝났을 때만 (마지막 저장·정리 중에 100%로 멈춰 보이지 않게)
+            let capped = min(v, 0.99)
+            if capped > items[i].progress { items[i].progress = capped }
         }
         if let out = obj["out"] as? String {
             items[i].outputs.append(URL(fileURLWithPath: out))

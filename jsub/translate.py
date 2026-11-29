@@ -333,7 +333,9 @@ class Translator:
         system = self._system(src, dst, hint, terms, notes.summary)
         result: list[str] = [""] * len(texts)
         t0 = time.time()
-        share = 0.55 if review else 1.0
+        # 초안·검수가 0~95%, 남은 줄 재번역이 마지막 5% (100%는 끝났을 때만)
+        span = 0.95
+        share = (0.55 if review else 1.0) * span
         for s in range(0, len(texts), BATCH):
             idx = list(range(s, min(s + BATCH, len(texts))))
             self._batch(system, texts, result, idx, dst)
@@ -346,11 +348,15 @@ class Translator:
                 self._review(system, texts, result, idx, dst)
                 log(f"    {dst} 검수: {idx[-1] + 1}/{len(texts)}  ({time.time() - t0:.0f}s)")
                 if progress:
-                    progress(share + (1 - share) * (idx[-1] + 1) / len(texts))
+                    progress(share + (span - share) * (idx[-1] + 1) / len(texts))
         # 원문 문자(가나/한자)나 원문에 없는 로마자가 남은 줄은 한 줄씩 다시 번역
-        for i, t in enumerate(result):
-            if leftover(t, texts[i], src, dst):
-                self._fix_leftover(system, texts, result, i, dst)
+        redo = [i for i, t in enumerate(result) if leftover(t, texts[i], src, dst)]
+        if redo:
+            log(f"    {dst} 재번역: {len(redo)}줄")
+        for k, i in enumerate(redo):
+            self._fix_leftover(system, texts, result, i, dst)
+            if progress:
+                progress(span + (1 - span) * (k + 1) / len(redo))
         return [postfix(t, dst) for t in result]
 
     def _term_glossary(self, notes: Notes, src: str, dst: str,
