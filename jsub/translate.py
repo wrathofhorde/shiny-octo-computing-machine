@@ -25,7 +25,7 @@ STYLE = {
           "반말이면 반말로. 일본 인명·지명은 국립국어원 외래어 표기법에 맞게 한글로.",
 }
 
-BATCH = 10        # 한 번에 번역할 자막 수
+BATCH = int(os.environ.get("JSUB_MT_BATCH", "20"))  # 한 번에 번역·검수할 자막 수
 CTX_PREV = 6      # 앞 문맥 (원문 → 번역)
 CTX_NEXT = 4      # 뒤 문맥 (원문만, 번역하지 않음)
 ANALYZE_CHUNK = 150  # 문서 분석 때 한 번에 읽는 자막 수
@@ -76,6 +76,51 @@ class Translator:
         self.model, self.tok = load(str(model_path))
         self.sampler = make_sampler(temp=0.0)
         self.throttle = Throttle(gpu)
+        self._prefix: dict[str, tuple[list[int], list]] = {}  # 공통 앞부분(시스템 지시) 캐시
+
+    # 같은 시스템 지시로 수백 번 요청하므로, 그 앞부분을 한 번만 계산해 두고 매번 복사해 씀
+    PREFIX_MIN = 64       # 이보다 짧은 앞부분은 캐시하지 않음 (토큰)
+    PREFIX_KEEP = 3       # 기억해 둘 앞부분 수 (번역·검수·교정 등)
+
+    def _prefix_cache(self, prompt: str, user: str):
+        """프롬프트 중 사용자 내용 앞부분의 KV 캐시 복사본과 남은 토큰. 쓸 수 없으면 None."""
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache, KVCache, make_prompt_cache
+
+        cut = prompt.rfind(user) if user else -1
+        if os.environ.get("JSUB_MT_PREFIX_CACHE", "1") == "0" or cut <= 0:
+            return None
+        pre_text = prompt[:cut]
+        ids = self.tok.encode(prompt, add_special_tokens=False)
+        hit = self._prefix.get(pre_text)
+        if hit is None:
+            pre = self.tok.encode(pre_text, add_special_tokens=False)
+            if len(pre) < self.PREFIX_MIN or ids[:len(pre)] != pre:
+                return None
+            cache = make_prompt_cache(self.model)
+            if not all(isinstance(c, (KVCache, ArraysCache)) for c in cache):
+                return None
+            for s in range(0, len(pre), 256):
+                self.model(mx.array(pre[s:s + 256])[None], cache=cache)
+                mx.eval([c.state for c in cache])
+            snap = []
+            for c in cache:
+                if isinstance(c, KVCache):
+                    k, v, off = c.state
+                    snap.append((KVCache, (k[..., :off, :], v[..., :off, :], off)))
+                else:
+                    snap.append((ArraysCache, c.state))
+            mx.eval([st for _, st in snap])
+            if len(self._prefix) >= self.PREFIX_KEEP:
+                self._prefix.pop(next(iter(self._prefix)))
+            hit = self._prefix[pre_text] = (pre, snap)
+        pre, snap = hit
+        if ids[:len(pre)] != pre or len(ids) <= len(pre):
+            return None
+        # 복사본: KV는 길이에 딱 맞게 잘라 둬서 다음 토큰이 들어올 때 새 버퍼로 옮겨 감 (원본 불변)
+        cache = [cls.from_state(st if cls is KVCache else (list(st[0]), st[1], st[2]))
+                 for cls, st in snap]
+        return cache, ids[len(pre):]
 
     def _chat(self, system: str, user: str, max_tokens: int, temp: float | None = None) -> str:
         from mlx_lm import stream_generate
@@ -92,8 +137,12 @@ class Translator:
         self.throttle.reset()
         # 토큰마다 쉬어서 GPU를 계속 붙잡지 않게 함 (--gpu)
         # prefill_step_size를 줄여 긴 입력(문서 분석)에서도 GPU 메모리 최고치를 낮춤 (16GB Mac)
+        kw = {}
+        hit = self._prefix_cache(prompt, user)
+        if hit is not None:
+            kw["prompt_cache"], prompt = hit
         for r in stream_generate(self.model, self.tok, prompt=prompt, max_tokens=max_tokens,
-                                 sampler=sampler, prefill_step_size=256):
+                                 sampler=sampler, prefill_step_size=256, **kw):
             parts.append(r.text)
             self.throttle.tick()
         return re.sub(r"<think>.*?</think>", "", "".join(parts), flags=re.S).strip()
