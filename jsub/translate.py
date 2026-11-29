@@ -131,15 +131,59 @@ class Translator:
             return fixed
         t0 = time.time()
         n = 0
-        for s in range(0, len(fixed), FIX_BATCH):
-            n += self._fix_batch(fixed, list(range(s, min(s + FIX_BATCH, len(fixed)))), src, notes)
+        # 고칠 표기가 들어 있는 줄만 (근처 줄끼리 묶어) 모델에 보낸다. 전체를 다 읽히면
+        # 2시간 영상에서 6분이 걸리는데 실제로 고쳐지는 곳은 거의 이 줄들뿐이다.
+        errs = [(a, b) for a, b in notes.errors if a != b]
+        targets = [i for i, t in enumerate(fixed) if any(a in t for a, _ in errs)]
+        batches: list[list[int]] = []
+        for i in targets:
+            if batches and i - batches[-1][-1] <= 3 and i - batches[-1][0] < FIX_BATCH:
+                batches[-1] += list(range(batches[-1][-1] + 1, i + 1))
+            else:
+                batches.append([i])
+        for k, idx in enumerate(batches):
+            n += self._fix_batch(fixed, idx, src, notes)
             if progress:
-                progress(min(1.0, (s + FIX_BATCH) / len(fixed)))
+                progress((k + 1) / len(batches))
         n += apply_errors(fixed, notes.errors)
         if src == "ja":
             n += apply_errors(fixed, term_variants(fixed, notes.terms))
         log(f"  원문 교정: {n}곳 수정 ({time.time() - t0:.0f}s)")
         return fixed
+
+    def hint_targets(self, notes: Notes, texts: list[str],
+                     limit: int = 100) -> list[tuple[str, list[str]]]:
+        """2차 인식에 줄 힌트 단어와, 각 단어로 고칠 곳을 찾을 표기(틀리게 받아 적힌 말) 목록.
+        - 인식 오류(県→ケン): 바뀐 말이 힌트, 틀린 표기가 들어 있는 줄이 다시 인식할 곳
+        - 1차 결과에 없는 용어: 소리가 같은 표기가 있는 줄만 (없으면 영상에 안 나온 말로 보고 뺌)
+        - 가나 표기만 다른 것(ジロジロ→じろじろ)은 다시 인식해도 얻을 게 없어 뺌"""
+        body = "".join(texts)
+        out: list[tuple[str, list[str]]] = []
+
+        def add(word: str, needle: str):
+            for w, ns in out:
+                if w == word:
+                    if needle not in ns:
+                        ns.append(needle)
+                    return
+            if len("、".join([w for w, _ in out] + [word])) <= limit:
+                out.append((word, [needle]))
+
+        for a, b in notes.errors:
+            if a == b or _kana_fold(a) == _kana_fold(b):
+                continue
+            w = _changed_word(a, b)
+            if w and len(w) >= 2 and _MEANINGFUL.search(w):  # 한 글자(荒)는 힌트로 약하고 헛짚기 쉬움
+                add(w, a)
+                for v in sound_alikes(texts, w):  # 같은 말이 다른 줄에서 다르게 적힌 곳 (県・件)
+                    add(w, v)
+        wrong = {a for a, _ in notes.errors}
+        for t in notes.terms:
+            if t in body or t in wrong or len(t) < 2 or not _MEANINGFUL.search(t):
+                continue
+            for v in sound_alikes(texts, t):
+                add(t, v)
+        return out
 
     def hint_for_asr(self, notes: Notes, texts: list[str], limit: int = 100) -> str:
         """2차 인식에 줄 힌트: 교정된 말 + 1차 인식에 그대로 나오지 않은 이름·용어.
@@ -483,6 +527,37 @@ def apply_errors(texts: list[str], errors: list[tuple[str, str]]) -> int:
                 i = j + len(a)
             texts[k] = "".join(out) + t[i:]
     return n
+
+
+_MEANINGFUL = re.compile(r"[\u3400-\u9fff\u3005\u30a1-\u30fa]")  # 한자·가타카나가 든 말
+
+
+_NO_PUNCT = re.compile(r"^[^\s。、，,．.！？!?「」『』・…〜~（）()]+$")
+
+
+def _kana_fold(s: str) -> str:
+    return "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" else c for c in s)
+
+
+def sound_alikes(texts: list[str], term: str, max_hits: int = 20) -> list[str]:
+    """본문에서 term과 소리가 같은 다른 표기(県 ↔ ケン)를 찾는다. 길이가 같거나 ±1인 조각만 본다."""
+    found: list[str] = []
+    seen: set[str] = set()
+    L = len(term)
+    for t in texts:
+        for n in {max(1, L - 1), L, L + 1}:
+            for i in range(len(t) - n + 1):
+                w = t[i:i + n]
+                if w in seen or w == term:
+                    continue
+                seen.add(w)
+                if not _NO_PUNCT.match(w):
+                    continue
+                if same_sound(w, term):
+                    found.append(w)
+                    if len(found) >= max_hits:
+                        return found
+    return found
 
 
 def term_variants(texts: list[str], terms: list[str]) -> list[tuple[str, str]]:

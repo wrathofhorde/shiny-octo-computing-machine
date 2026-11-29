@@ -63,6 +63,7 @@ DASH = "- "  # 한 자막에 두 사람 대사가 있을 때 각 줄 앞에 붙�
 # ---------------------------------------------------------------- progress (앱 연동용)
 
 PROGRESS = False
+ASR_SPAN = (0.0, 1.0)  # 부분 재인식 때 구간별 진행률을 전체 진행률로 환산
 CPU_THREADS = 1  # main()에서 --cpu 비율로 정함
 GPU_PERCENT = 100  # main()에서 --gpu 로 정함
 
@@ -92,7 +93,8 @@ class _ProgressBar:
     def update(self, k):
         self.n += k
         self.throttle.tick()
-        p = round(min(1.0, self.n / self.total), 3)
+        a, b = ASR_SPAN
+        p = round(a + (b - a) * min(1.0, self.n / self.total), 3)
         if p - self._last >= 0.01:
             self._last = p
             emit(stage="asr", p=p)
@@ -170,10 +172,18 @@ def whisper_prompt(lang: str, prompt: str | None) -> str | None:
 ASR_TEMPS = tuple(float(x) for x in os.environ.get("JSUB_ASR_TEMPS", "0,0.4,0.8").split(","))
 
 
+# 인식 중 MLX가 다 쓴 GPU 메모리를 재사용하려고 쌓아 두는 캐시 상한. 제한이 없으면 2시간 영상에서
+# 11~13GB까지 불어나 16GB 맥이 스왑을 쓰며 느려졌다 (20분 구간: 5.3GB → 3.5GB).
+ASR_CACHE_GB = float(os.environ.get("JSUB_ASR_CACHE_GB", "1"))
+
+
 def transcribe(audio, model: Path, lang: str, prompt: str | None, verbose: bool) -> dict:
     import types
 
+    import mlx.core as mx
     import mlx_whisper  # 무거운 import는 필요할 때만
+
+    mx.set_cache_limit(int(ASR_CACHE_GB * 2**30))
 
     tm = sys.modules["mlx_whisper.transcribe"]
     if PROGRESS:
@@ -190,6 +200,13 @@ def transcribe(audio, model: Path, lang: str, prompt: str | None, verbose: bool)
                 kw["prompt"] = prompt
             return orig(**kw)
         tm.DecodingOptions = options
+    try:
+        return _transcribe(mlx_whisper, audio, model, lang, prompt, verbose)
+    finally:
+        mx.clear_cache()
+
+
+def _transcribe(mlx_whisper, audio, model, lang, prompt, verbose) -> dict:
     return mlx_whisper.transcribe(
         audio,
         path_or_hf_repo=str(model),
@@ -216,9 +233,34 @@ def is_hallucination(text: str, lang: str) -> bool:
     return False
 
 
-def collect_words(result: dict, lang: str) -> list[Word]:
+_PUNCT_RE = re.compile(r"[\s。、，,．.！？!?「」『』・…ー〜~]")
+
+
+def prompt_leak(text: str, lang: str, prompt: str | None) -> bool:
+    """말이 없는 구간에서 Whisper가 힌트 문장을 그대로 받아 적은 것 (日本語の会話。読点と句点…)."""
+    t = _PUNCT_RE.sub("", text)
+    if not t:
+        return False
+    style = PUNCT_PROMPT.get(lang, "")
+    pieces = [_PUNCT_RE.sub("", x) for x in re.split(r"[。、]", style)]
+    if any(len(x) >= 3 and x in t for x in pieces):
+        return True
+    # 힌트에만 나오는 낱말(読点・句点・疑問符)은 실제 대화에서 거의 쓰지 않으므로 조각만 나와도 버림
+    if lang == "ja" and re.search(r"読点|句点|疑問符", t):
+        return True
+    if len(t) >= 4 and t in _PUNCT_RE.sub("", style):
+        return True
+    # 이름 힌트 목록을 그대로 읽은 것 (ケン、ユキ、点字)
+    hints = [_PUNCT_RE.sub("", x) for x in re.split(r"[、,\s]", prompt or "") if x.strip()]
+    return any(a and b and a + b in t for a, b in zip(hints, hints[1:]))
+
+
+def collect_words(result: dict, lang: str, prompt: str | None = None,
+                  offset: float = 0.0) -> list[Word]:
     words: list[Word] = []
     for seg in result.get("segments", []):
+        if prompt_leak(seg.get("text", ""), lang, prompt):
+            continue
         # 무음 확률이 높고 신뢰도가 낮은 구간은 버림
         if seg.get("no_speech_prob", 0) > 0.6 and seg.get("avg_logprob", 0) < -1.0:
             continue
@@ -228,7 +270,8 @@ def collect_words(result: dict, lang: str) -> list[Word]:
             continue
         for w in seg.get("words", []):
             if w["word"].strip():
-                words.append(Word(w["word"], float(w["start"]), float(w["end"])))
+                words.append(Word(w["word"], float(w["start"]) + offset,
+                                  float(w["end"]) + offset))
     return words
 
 
@@ -692,12 +735,8 @@ def process(src: Path, args, model: Path | None) -> None:
         audio = load_audio(src)
         segs = None  # 화자 구간 (2차 인식 때 재사용)
 
-        def recognize(prompt: str | None):
+        def to_cues(words: list[Word]) -> list[Cue]:
             nonlocal segs
-            emit(stage="asr", p=0)
-            result = transcribe(audio, model, args.lang, whisper_prompt(args.lang, prompt),
-                                args.verbose)
-            words = collect_words(result, args.lang)
             if args.speakers >= 0 and words:
                 if segs is None and diarization_models():
                     emit(stage="speakers", p=0)
@@ -706,11 +745,17 @@ def process(src: Path, args, model: Path | None) -> None:
                     print(f"  화자 구분 ({time.time() - t1:.1f}초)")
                 if segs:
                     print(f"  화자 {assign_speakers(words, segs)}명")
-            cues = finalize(build_cues(words, args.max_chars, args.max_lines,
+            return finalize(build_cues(words, args.max_chars, args.max_lines,
                                        args.max_dur, args.gap, args.min_chars), args)
-            return result, cues
 
-        result, cues = recognize(args.prompt)
+        def recognize(prompt: str | None):
+            emit(stage="asr", p=0)
+            wp = whisper_prompt(args.lang, prompt)
+            result = transcribe(audio, model, args.lang, wp, args.verbose)
+            words = collect_words(result, args.lang, wp)
+            return result, words, to_cues(words)
+
+        result, words, cues = recognize(args.prompt)
         el = time.time() - t0
         speed = f", 실시간 대비 {dur/el:.1f}배" if el > 0 and dur else ""
         print(f"  자막 {len(cues)}개, 인식 {el:.1f}초{speed}")
@@ -720,11 +765,20 @@ def process(src: Path, args, model: Path | None) -> None:
             notes = get_translator(args).analyze(
                 cue_texts(cues), args.lang, args.prompt,
                 progress=lambda p: emit(stage="analyze", p=round(p, 3)))
-            hint = _translator.hint_for_asr(notes, cue_texts(cues))
+            targets = _translator.hint_targets(notes, cue_texts(cues))
+            hint = "、".join(w for w, _ in targets)
             if hint and not args.no_rescan:
-                print(f"  2차 인식 (힌트: {hint})")
                 t1 = time.time()
-                result, cues = recognize(" ".join(x for x in (args.prompt, hint) if x))
+                prompt2 = " ".join(x for x in (args.prompt, hint) if x)
+                regions = rescan_regions(cues, targets, dur)
+                if regions is None:
+                    print(f"  2차 인식 (힌트: {hint}, 전체)")
+                    result, words, cues = recognize(prompt2)
+                else:
+                    span = sum(b - a for a, b in regions)
+                    print(f"  2차 인식 (힌트: {hint}, {len(regions)}구간 {span:.0f}초)")
+                    words = rescan(audio, model, args, words, regions, prompt2)
+                    cues = to_cues(words)
                 print(f"  자막 {len(cues)}개, 2차 인식 {time.time() - t1:.1f}초")
         else:
             write_all(cues, outdir, stem, args.lang, args.format)
@@ -734,6 +788,55 @@ def process(src: Path, args, model: Path | None) -> None:
 
     if use_llm(args):
         translate_cues(cues, outdir, stem, args, notes)
+
+
+RESCAN_PAD = 1.5        # 다시 인식할 자막 앞뒤 여유(초)
+RESCAN_MAX_SHARE = 0.4  # 다시 인식할 구간이 영상의 이 비율을 넘으면 전체를 다시 인식
+
+
+def rescan_regions(cues: list[Cue], targets: list[tuple[str, list[str]]],
+                   dur: float) -> list[tuple[float, float]] | None:
+    """힌트 단어가 고칠 곳(틀리게 받아 적힌 표기)이 들어 있는 자막 구간만 골라 합친다.
+    너무 많으면 None (전체 재인식)."""
+    needles = [n for _, ns in targets for n in ns]
+    spans = sorted((max(0.0, c.start - RESCAN_PAD), c.end + RESCAN_PAD)
+                   for c in cues if any(n in "".join(c.parts or [c.text]) for n in needles))
+    merged: list[list[float]] = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1] + 1.0:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    total = sum(b - a for a, b in merged)
+    if not merged or (dur and total > dur * RESCAN_MAX_SHARE):
+        return None
+    return [(a, b) for a, b in merged]
+
+
+def rescan(audio, model: Path, args, words: list[Word], regions: list[tuple[float, float]],
+           prompt: str) -> list[Word]:
+    """골라낸 구간만 힌트를 넣어 다시 인식하고, 그 구간의 단어를 바꿔 끼운다."""
+    global ASR_SPAN
+    emit(stage="asr", p=0)
+    wp = whisper_prompt(args.lang, prompt)
+    total = sum(b - a for a, b in regions) or 1.0
+    done = 0.0
+    out = list(words)
+    try:
+        for a, b in regions:
+            ASR_SPAN = (done / total, (done + b - a) / total)
+            clip = audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)]
+            res = transcribe(clip, model, args.lang, wp, args.verbose)
+            # 잘린 가장자리 단어를 피해, 여유의 안쪽 부분만 바꿔 끼운다
+            lo, hi = a + RESCAN_PAD / 2, b - RESCAN_PAD / 2
+            new = [w for w in collect_words(res, args.lang, wp, offset=a)
+                   if lo <= (w.start + w.end) / 2 < hi]
+            out = [w for w in out if not (lo <= (w.start + w.end) / 2 < hi)] + new
+            done += b - a
+    finally:
+        ASR_SPAN = (0.0, 1.0)
+    out.sort(key=lambda w: w.start)
+    return out
 
 
 def use_llm(args) -> bool:
