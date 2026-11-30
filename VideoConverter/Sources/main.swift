@@ -13,9 +13,10 @@ let keepExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv"]
 let targetShortSide = 720
 
 enum Codec: String, CaseIterable, Identifiable {
-    case h264 = "H.264 (호환성 좋음)"
-    case hevc = "HEVC (더 작은 크기)"
+    case hevchw = "HEVC 하드웨어 (빠르고 작음)"
     case h264hw = "H.264 하드웨어 (빠름)"
+    case hevc = "HEVC (가장 작은 크기)"
+    case h264 = "H.264 (호환성 좋음)"
     var id: String { rawValue }
 }
 
@@ -82,6 +83,8 @@ struct VideoItem: Identifiable {
     var status: ItemStatus = .waiting
     var outputURL: URL?
     var outputSize: Int64?
+    var startedAt: Date?
+    var elapsed: Double = 0   // 변환에 걸린 시간(초)
 
     var targetSize: (Int, Int)? {
         guard let i = info, i.width > 0, i.height > 0 else { return nil }
@@ -107,8 +110,8 @@ final class ErrorBuffer: @unchecked Sendable {
 final class ConverterModel: ObservableObject {
     @Published var items: [VideoItem] = [] { didSet { updateDockBadge() } }
     @Published var isConverting = false { didSet { updateDockBadge() } }
-    @Published var codec: Codec = Codec(rawValue: UserDefaults.standard.string(forKey: "codec") ?? "") ?? .h264 {
-        didSet { UserDefaults.standard.set(codec.rawValue, forKey: "codec") }
+    @Published var codec: Codec = Codec(rawValue: UserDefaults.standard.string(forKey: "codec2") ?? "") ?? .hevchw {
+        didSet { UserDefaults.standard.set(codec.rawValue, forKey: "codec2") }
     }
     @Published var cpuLimit: CPULimit = CPULimit(rawValue: UserDefaults.standard.integer(forKey: "cpuLimit")) ?? .full {
         didSet { UserDefaults.standard.set(cpuLimit.rawValue, forKey: "cpuLimit") }
@@ -116,6 +119,19 @@ final class ConverterModel: ObservableObject {
 
     let ffmpegPath = findTool("ffmpeg")
     let ffprobePath = findTool("ffprobe")
+
+    /// 이번 변환 전체에 걸린 시간(초). 변환을 시작할 때마다 0부터 다시 잰다
+    @Published var totalElapsed: Double = 0
+    private var batchStart: Date?
+    private var clock: Timer?
+
+    private func tick() {
+        let now = Date()
+        if let b = batchStart { totalElapsed = now.timeIntervalSince(b) }
+        if let i = items.firstIndex(where: { $0.status == .converting }), let s = items[i].startedAt {
+            items[i].elapsed = now.timeIntervalSince(s)
+        }
+    }
 
     private var cancelRequested = false
     private var currentProcess: Process?
@@ -270,6 +286,11 @@ final class ConverterModel: ObservableObject {
         guard !isConverting, ffmpegPath != nil else { return }
         isConverting = true
         cancelRequested = false
+        batchStart = Date()
+        totalElapsed = 0
+        clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled], reason: "동영상 변환 중")
         for i in items.indices where items[i].status.isPending {
@@ -280,6 +301,9 @@ final class ConverterModel: ObservableObject {
             while !cancelRequested, let next = items.first(where: { $0.status == .waiting }) {
                 await convert(next.id)
             }
+            clock?.invalidate(); clock = nil
+            tick()
+            batchStart = nil
             if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
             finishedBadge = !cancelRequested && !NSApp.isActive
             isConverting = false
@@ -314,7 +338,9 @@ final class ConverterModel: ObservableObject {
         let n = cpuLimit.threads
         var a = ["-hide_banner", "-nostdin", "-y", "-v", "error"]
         if let n { a += ["-threads", "\(n)", "-filter_threads", "\(n)"] }  // 디코더/필터 스레드
-        a += ["-i", item.url.path,
+        // 원본 읽기(디코딩)도 전용 칩으로. 지원하지 않는 형식이면 ffmpeg가 자동으로 CPU 디코딩으로 넘어감
+        a += ["-hwaccel", "videotoolbox",
+              "-i", item.url.path,
               "-map", "0:v:0", "-map", "0:a:0?",
               "-map_metadata", "0",
               "-vf", scale]
@@ -327,6 +353,10 @@ final class ConverterModel: ObservableObject {
             if let n { x265 += ":pools=\(n):frame-threads=\(max(1, min(4, n / 2)))" }
             a += ["-c:v", "libx265", "-preset", "medium", "-crf", "26", "-pix_fmt", "yuv420p",
                   "-tag:v", "hvc1", "-x265-params", x265]
+        case .hevchw:
+            var kbps = 1600
+            if let br = item.info?.bitRate, br > 0 { kbps = max(400, min(kbps, br / 1000 * 6 / 10)) }
+            a += ["-c:v", "hevc_videotoolbox", "-b:v", "\(kbps)k", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
         case .h264hw:
             var kbps = 2500
             if let br = item.info?.bitRate, br > 0 { kbps = max(600, min(kbps, br / 1000 * 8 / 10)) }
@@ -351,6 +381,8 @@ final class ConverterModel: ObservableObject {
         let out = outputURL(for: items[i0].url)
         items[i0].status = .converting
         items[i0].progress = 0
+        items[i0].startedAt = Date()
+        items[i0].elapsed = 0
         items[i0].outputURL = out
         let args = buildArgs(items[i0], out: out)
         let duration = items[i0].info?.duration ?? 0
@@ -359,6 +391,7 @@ final class ConverterModel: ObservableObject {
         currentProcess = nil
 
         guard let i = index(id) else { return }
+        items[i].elapsed = Date().timeIntervalSince(items[i].startedAt ?? Date())
         if cancelRequested {
             try? FileManager.default.removeItem(at: out)
             items[i].status = .cancelled
@@ -495,13 +528,14 @@ struct ItemRow: View {
     private var rightLabel: String {
         switch item.status {
         case .waiting: return "대기"
-        case .converting: return "\(Int(item.progress * 100))%"
+        case .converting: return "\(Int(item.progress * 100))% · \(formatDuration(item.elapsed))"
         case .done:
+            let time = "\(formatDuration(item.elapsed)) 소요"
             if let o = item.outputSize, item.inputSize > 0 {
                 let pct = Int((1 - Double(o) / Double(item.inputSize)) * 100)
-                return "\(formatBytes(item.inputSize)) → \(formatBytes(o)) (\(pct >= 0 ? "-" : "+")\(abs(pct))%)"
+                return "\(formatBytes(item.inputSize)) → \(formatBytes(o)) (\(pct >= 0 ? "-" : "+")\(abs(pct))%) · \(time)"
             }
-            return "완료"
+            return "완료 · \(time)"
         case .cancelled: return "취소됨"
         case .failed: return "실패"
         }
@@ -642,6 +676,9 @@ struct ContentView: View {
         let inSum = done.reduce(Int64(0)) { $0 + $1.inputSize }
         let outSum = done.reduce(Int64(0)) { $0 + ($1.outputSize ?? 0) }
         if inSum > outSum, outSum > 0 { s += " · \(formatBytes(inSum - outSum)) 절약" }
+        if vm.totalElapsed >= 1 {
+            s += vm.isConverting ? " · \(formatDuration(vm.totalElapsed)) 경과" : " · 총 \(formatDuration(vm.totalElapsed)) 소요"
+        }
         return s
     }
 }
