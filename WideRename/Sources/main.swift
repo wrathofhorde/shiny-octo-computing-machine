@@ -1,4 +1,4 @@
-// Wide Rename — 사진/영상 파일 이름을 촬영 시각(YYYYMMDD_HHMMSS)으로 일괄 변경
+// Wide Rename — 사진/영상 파일 이름을 촬영 시각(YYYYMMDD_HHMMSSmmm)으로 일괄 변경
 import SwiftUI
 import AppKit
 import ImageIO
@@ -178,7 +178,6 @@ enum MetadataReader {
 @MainActor @Observable
 final class Store {
     var items: [FileItem] = []
-    var includeMillis = false { didSet { recompute() } }
     var useFileDateFallback = true { didSet { recompute() } }
     var includeSubfolders = true
     var loadingCount = 0
@@ -315,14 +314,11 @@ final class Store {
         let byDir = Dictionary(grouping: units.indices, by: { units[$0].dir })
         for (dir, uidx) in byDir {
             var taken = staying[dir] ?? []
-            let perSecond = Dictionary(grouping: uidx, by: { units[$0].cap.stamp })
+            // 항상 밀리초까지: YYYYMMDD_HHMMSSmmm (밀리초 정보가 없으면 000)
             var candidate: [Int: String] = [:]
             for u in uidx {
                 let c = units[u].cap
-                let burst = (perSecond[c.stamp]?.count ?? 0) > 1
-                if includeMillis { candidate[u] = c.stamp + "_" + (c.millis ?? "000") }
-                else if burst, let ms = c.millis { candidate[u] = c.stamp + "_" + ms }
-                else { candidate[u] = c.stamp }
+                candidate[u] = c.stamp + (c.millis ?? "000")
             }
             // 이미 원하는 이름인 묶음이 먼저 자리를 차지 (다시 돌려도 이름이 바뀌지 않도록)
             let sorted = uidx.sorted { a, b in
@@ -461,8 +457,6 @@ struct ContentView: View {
             Button { openPanel() } label: { Label("추가…", systemImage: "plus") }
                 .keyboardShortcut("o")
             Toggle("하위 폴더 포함", isOn: $store.includeSubfolders)
-            Toggle("밀리초 항상 붙이기", isOn: $store.includeMillis)
-                .help("끄면 YYYYMMDD_HHMMSS. 같은 초에 찍힌 연사는 자동으로 _밀리초가 붙어요.")
             Toggle("메타데이터 없으면 파일 날짜 사용", isOn: $store.useFileDateFallback)
                 .help("스크린샷·편집본처럼 촬영 시각이 없는 파일은 파일 생성일/수정일 중 이른 날짜를 씁니다.")
             Spacer()
@@ -477,7 +471,7 @@ struct ContentView: View {
         VStack(spacing: 12) {
             Image(systemName: "photo.on.rectangle.angled").font(.system(size: 54)).foregroundStyle(.secondary)
             Text("사진·영상 파일이나 폴더를 여기에 끌어다 놓으세요").font(.title3)
-            Text("촬영 시각(EXIF·영상 메타데이터)을 읽어 YYYYMMDD_HHMMSS 형식 이름을 만들어요")
+            Text("촬영 시각(EXIF·영상 메타데이터)을 읽어 YYYYMMDD_HHMMSSmmm(밀리초까지) 형식 이름을 만들어요")
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -608,7 +602,7 @@ struct WideRenameApp: App {
 enum Main {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
-        // 터미널 확인용: WideRename --plan [--ms] [--apply] <파일/폴더…>
+        // 터미널 확인용: WideRename --plan [--apply] [--undo] <파일/폴더…>
         if args.first == "--plan" {
             Task { @MainActor in
                 await runCLI(Array(args.dropFirst()))
@@ -622,7 +616,6 @@ enum Main {
 
     @MainActor static func runCLI(_ args: [String]) async {
         let store = Store()
-        store.includeMillis = args.contains("--ms")
         await store.add(args.filter { !$0.hasPrefix("--") }.map { URL(fileURLWithPath: $0) })
         for it in store.items {
             let c = it.used ?? it.meta
