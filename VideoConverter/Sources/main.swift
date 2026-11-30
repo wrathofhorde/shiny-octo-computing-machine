@@ -11,6 +11,8 @@ let videoExtensions: Set<String> = [
 /// 이 확장자는 그대로 유지하고, 나머지는 mp4로 저장
 let keepExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv"]
 let targetShortSide = 720
+/// 하드웨어 인코더 화질 값. 55 ≈ H.264(CRF 23)와 비슷한 화질·크기. 올리면 화질↑ 크기↑
+let hwQuality = 55
 
 enum Codec: String, CaseIterable, Identifiable {
     case hevchw = "HEVC 하드웨어 (빠르고 작음)"
@@ -143,7 +145,11 @@ final class ConverterModel: ObservableObject {
     private var lastBadge: String?
     private var activeObserver: NSObjectProtocol?
 
+    /// 앱 종료 처리(AppDelegate)에서 접근하기 위한 참조
+    static weak var current: ConverterModel?
+
     init() {
+        ConverterModel.current = self
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -316,6 +322,18 @@ final class ConverterModel: ObservableObject {
         currentProcess?.terminate()
     }
 
+    /// 앱을 종료할 때: ffmpeg가 혼자 남아 계속 돌지 않도록 끝내고, 만들던 파일을 지운다
+    func stopForQuit() {
+        cancelRequested = true
+        guard let p = currentProcess, p.isRunning else { return }
+        let out = items.first { $0.status == .converting }?.outputURL
+        p.terminate()
+        let deadline = Date().addingTimeInterval(3)
+        while p.isRunning && Date() < deadline { usleep(50_000) }
+        if p.isRunning { kill(p.processIdentifier, SIGKILL); p.waitUntilExit() }
+        if let out { try? FileManager.default.removeItem(at: out) }
+    }
+
     private func index(_ id: UUID) -> Int? { items.firstIndex { $0.id == id } }
 
     private func outputURL(for src: URL) -> URL {
@@ -354,13 +372,10 @@ final class ConverterModel: ObservableObject {
             a += ["-c:v", "libx265", "-preset", "medium", "-crf", "26", "-pix_fmt", "yuv420p",
                   "-tag:v", "hvc1", "-x265-params", x265]
         case .hevchw:
-            var kbps = 1600
-            if let br = item.info?.bitRate, br > 0 { kbps = max(400, min(kbps, br / 1000 * 6 / 10)) }
-            a += ["-c:v", "hevc_videotoolbox", "-b:v", "\(kbps)k", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
+            // 화질 고정(-q:v, 1~100 높을수록 고화질). 크기는 영상 내용에 따라 달라짐
+            a += ["-c:v", "hevc_videotoolbox", "-q:v", "\(hwQuality)", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
         case .h264hw:
-            var kbps = 2500
-            if let br = item.info?.bitRate, br > 0 { kbps = max(600, min(kbps, br / 1000 * 8 / 10)) }
-            a += ["-c:v", "h264_videotoolbox", "-b:v", "\(kbps)k", "-pix_fmt", "yuv420p"]
+            a += ["-c:v", "h264_videotoolbox", "-q:v", "\(hwQuality)", "-pix_fmt", "yuv420p"]
         }
         a += ["-c:a", "aac", "-b:a", "128k"]
         if ["mp4", "mov", "m4v"].contains(out.pathExtension.lowercased()) {
@@ -685,6 +700,22 @@ struct ContentView: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    /// 변환 중에 종료하려 하면 확인을 받고, 종료할 때는 ffmpeg도 함께 끝낸다
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model = ConverterModel.current, model.isConverting else { return .terminateNow }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "변환 중입니다. 종료할까요?"
+        alert.informativeText = "진행 중인 변환은 중단되고, 만들던 파일은 삭제됩니다. 이미 끝난 파일은 그대로 남습니다."
+        alert.addButton(withTitle: "계속 변환")
+        alert.addButton(withTitle: "종료")
+        if alert.runModal() == .alertSecondButtonReturn {
+            model.stopForQuit()
+            return .terminateNow
+        }
+        return .terminateCancel
+    }
 }
 
 @main
