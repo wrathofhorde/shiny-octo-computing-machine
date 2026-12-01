@@ -13,7 +13,7 @@ let keepExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv"]
 let targetShortSide = 720
 /// 하드웨어 인코더 화질 값(1~100). 올리면 화질↑ 크기↑
 /// 실제 2시간 영상 측정(HEVC 하드웨어): 55 → VMAF 85/647MB, 60 → 88/771MB, 65 → 90/945MB, 70 → 93/1352MB
-let hwQuality = 65
+let hwQuality = 60
 
 enum Codec: String, CaseIterable, Identifiable {
     case hevchw = "HEVC 하드웨어 (빠르고 작음)"
