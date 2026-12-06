@@ -413,7 +413,7 @@ class Translator:
         """문서에서 찾은 용어를 번역 언어로 한 번에 옮겨 표기를 통일. 사용자 용어집이 우선."""
         fixed = {a: b for a, b in user}
         # 원문 교정에서 나온 이름(県 → ケン)도 표기를 통일할 용어에 포함
-        cands = notes.terms + [_changed_word(a, b) for a, b in notes.errors]
+        cands = notes.terms + [_changed_word(a, b).strip() for a, b in notes.errors]
         todo = list(dict.fromkeys(t for t in cands if t and t not in fixed))
         out = dict(fixed)
         if todo:
@@ -423,28 +423,36 @@ class Translator:
                     "Use standard Hepburn romanization for Japanese names." if dst == "en" else "")
             ans = self._chat(
                 f"You are a professional {dname} translator. Topic: {notes.summary}",
-                f"Translate each name/term into {dname} as it should appear in subtitles. {rule}\n"
-                "Output one line per item as 'original = translation', nothing else.\n"
-                + "\n".join(todo), max_tokens=40 * len(todo) + 50)
-            for line in ans.splitlines():
-                if "=" in line:
-                    a, b = (x.strip().lstrip("-*• ").strip() for x in line.split("=", 1))
-                    if a in todo and b and not LEFTOVER.search(b):
-                        out[a] = b
+                f"Translate each numbered name/term into {dname} as it should appear in "
+                f"subtitles. {rule}\n"
+                "Output one line per item as '[n] translation', nothing else.\n"
+                + "\n".join(f"[{n}] {t}" for n, t in enumerate(todo, 1)),
+                max_tokens=40 * len(todo) + 50)
+            # 'original = translation' 형식은 모델이 왼쪽 원문까지 번역해 버려 짝을 못 찾으므로 번호로 맞춤
+            for n, b in _numbered(ans).items():
+                b = b.split("=")[-1].split("→")[-1].strip().strip("'\"")
+                if 1 <= n <= len(todo) and b and not LEFTOVER.search(b):
+                    out[todo[n - 1]] = b
         return list(out.items())
 
     def _fix_leftover(self, system, texts, result, i, dst):
         """원문 문자가 남은 줄: 초안을 보여주면 그대로 베끼므로, 원문만 주고 새로 번역.
         그래도 남으면 남은 단어만 따로 번역해 치환."""
-        ctx = " ".join(texts[max(0, i - 2):i])
+        dname = LANG_NAMES.get(dst, dst)
+        ctx = texts[max(0, i - 2):i]
         for temp in (0.0, 0.4, 0.7):
-            user = (f"Context: {ctx}\n\nTranslate into {LANG_NAMES.get(dst, dst)}. Use ONLY "
-                    f"{LANG_NAMES.get(dst, dst)} script (no Japanese/Chinese characters, "
-                    f"no romanized words), following the glossary. "
-                    f"Output only the translation.\n\n{texts[i]}")
-            out = self._chat(system, user, max_tokens=150, temp=temp).splitlines()
-            if out and not leftover(out[0], texts[i], "ja", dst):
-                result[i] = out[0].strip()
+            user = []
+            if ctx:  # 문맥까지 번역해 한 줄에 몰아넣는 일이 있어, 번역할 줄과 확실히 구분
+                user += ["Previous lines (context only, do NOT translate or output):",
+                         *[f"  {t}" for t in ctx], ""]
+            user += [f"Translate ONLY line [1] into {dname}. Use ONLY {dname} script "
+                     "(no Japanese/Chinese characters, no romanized words), following the "
+                     "glossary. Output exactly one line as '[1] translation', nothing else.",
+                     f"[1] {texts[i]}"]
+            out = self._chat(system, "\n".join(user), max_tokens=150, temp=temp)
+            got = _numbered(out).get(1) or (out.splitlines()[0].strip() if out else "")
+            if got and not leftover(got, texts[i], "ja", dst) and not too_long(got, texts[i]):
+                result[i] = got
                 return
         for word in set(re.findall(r"[぀-ヿ一-鿿]+", result[i])):
             w = self._chat(system, f"Translate the Japanese word '{word}' into "
@@ -513,8 +521,9 @@ class Translator:
             return  # 형식이 깨지면 초안 유지
         for n, i in enumerate(idx, 1):
             new = re.sub(r"^(final translation|final|draft)\s*:\s*", "", got[n], flags=re.I).strip()
-            if new and not (leftover(new, texts[i], "ja", dst)
-                            and not leftover(result[i], texts[i], "ja", dst)):
+            if new and not too_long(new, texts[i]) and not (
+                    leftover(new, texts[i], "ja", dst)
+                    and not leftover(result[i], texts[i], "ja", dst)):
                 result[i] = new
 
     @staticmethod
@@ -654,6 +663,11 @@ def leftover(text: str, source: str, src: str, dst: str) -> bool:
     if dst == "ko":
         return any(w not in source for w in re.findall(r"[A-Za-z]{3,}", text))
     return False
+
+
+def too_long(text: str, source: str) -> bool:
+    """번역이 원문보다 지나치게 길면 옆 줄 내용까지 끌어온 것 (일→한 길이는 대개 0.7~1.5배)."""
+    return len(text.replace(" ", "")) > 2.2 * len(source.replace(" ", "")) + 8
 
 
 LEFTOVER = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
