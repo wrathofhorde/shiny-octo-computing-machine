@@ -375,7 +375,7 @@ class Translator:
                   progress=None, notes: Notes | None = None, review: bool = True) -> list[str]:
         notes = notes or Notes()
         texts = [i.text.replace("\n", "") for i in items]
-        terms = self._term_glossary(notes, src, dst, glossary or [])
+        terms = self._term_glossary(notes, src, dst, glossary or [], texts)
         if terms:
             log("  용어 표기: " + ", ".join(f"{a}={b}" for a, b in terms[:12])
                 + (" …" if len(terms) > 12 else ""))
@@ -409,11 +409,14 @@ class Translator:
         return [postfix(t, dst) for t in result]
 
     def _term_glossary(self, notes: Notes, src: str, dst: str,
-                       user: list[tuple[str, str]]) -> list[tuple[str, str]]:
+                       user: list[tuple[str, str]],
+                       texts: list[str] = ()) -> list[tuple[str, str]]:
         """문서에서 찾은 용어를 번역 언어로 한 번에 옮겨 표기를 통일. 사용자 용어집이 우선."""
         fixed = {a: b for a, b in user}
         # 원문 교정에서 나온 이름(県 → ケン)도 표기를 통일할 용어에 포함
         cands = notes.terms + [_changed_word(a, b).strip() for a, b in notes.errors]
+        if src == "ja":  # 분석에서 짧은 이름(ケン)이 자주 빠져 줄마다 케인·케로 갈리므로 직접 보충
+            cands += [w for w in katakana_names(texts) if not any(w in t for t in cands)]
         todo = list(dict.fromkeys(t for t in cands if t and t not in fixed))
         out = dict(fixed)
         if todo:
@@ -663,6 +666,16 @@ def leftover(text: str, source: str, src: str, dst: str) -> bool:
     if dst == "ko":
         return any(w not in source for w in re.findall(r"[A-Za-z]{3,}", text))
     return False
+
+
+_KATA_WORD = re.compile(r"[\u30a1-\u30fa\u30fc][\u30a1-\u30fa\u30fc・]+")
+
+
+def katakana_names(texts: list[str], min_count: int = 2, limit: int = 20) -> list[str]:
+    """두 번 이상 나오는 가타카나 단어 (인물 이름·외래어). 용어집에 넣어 번역 표기를 통일."""
+    from collections import Counter
+    cnt = Counter(w.strip("・ー") for t in texts for w in _KATA_WORD.findall(t))
+    return [w for w, c in cnt.most_common() if c >= min_count and len(w) >= 2][:limit]
 
 
 def too_long(text: str, source: str) -> bool:
