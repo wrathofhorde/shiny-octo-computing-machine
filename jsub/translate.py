@@ -692,6 +692,8 @@ def postfix(text: str, dst: str) -> str:
     if dst == "ko":
         # 숫자+단위는 붙여 쓴다: '1967 년' → '1967년', '25 도' → '25도'
         text = re.sub(rf"(\d) (?=[{KO_COUNTERS}](?:[^가-힣]|$|[가-힣]))", r"\1", text)
+        # 원문 자막처럼 문장 끝 마침표는 뺌 (모델마다·줄마다 붙었다 안 붙었다 해서 들쭉날쭉). '...'은 유지
+        text = re.sub(r"(?<!\.)\.$", "", text)
     return text
 
 

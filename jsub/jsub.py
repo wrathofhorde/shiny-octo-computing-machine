@@ -697,8 +697,11 @@ WRITERS = {"srt": write_srt, "vtt": write_vtt, "txt": write_txt}
 
 # ---------------------------------------------------------------- main
 
-DEFAULT_MT_MODEL = "Qwen3.5-9B-4bit"
-_translator = None
+# 원문 분석·교정은 일본어를 잘 다루는 범용 모델, 번역은 번역 전용 모델 (없으면 범용 모델로)
+DEFAULT_FIX_MODEL = "Qwen3.5-9B-4bit"
+DEFAULT_MT_MODEL = "Index-Translate-9B-4bit"
+_llm = None          # 지금 올라와 있는 LLM (메모리 때문에 한 번에 하나만)
+_llm_path: Path | None = None
 
 
 def write_all(cues: list[Cue], outdir: Path, stem: str, lang: str, formats: str) -> None:
@@ -762,10 +765,11 @@ def process(src: Path, args, model: Path | None) -> None:
 
         if use_llm(args) and not args.no_analyze and cues:
             # 1차 결과로 문서 분석 → 찾은 이름·용어를 힌트로 2차 인식
-            notes = get_translator(args).analyze(
+            fixer = get_llm(args, "fix")
+            notes = fixer.analyze(
                 cue_texts(cues), args.lang, args.prompt,
                 progress=lambda p: emit(stage="analyze", p=round(p, 3)))
-            targets = _translator.hint_targets(notes, cue_texts(cues))
+            targets = fixer.hint_targets(notes, cue_texts(cues))
             hint = "、".join(w for w, _ in targets)
             if hint and not args.no_rescan:
                 t1 = time.time()
@@ -848,22 +852,42 @@ def cue_texts(cues: list[Cue]) -> list[str]:
     return [t for c in cues for t in (c.parts or [c.text])]
 
 
-def get_translator(args):
-    global _translator
+def llm_path(args, role: str) -> Path:
+    """role: 'fix' (문서 분석·원문 교정) 또는 'mt' (번역). 지정 모델이 없으면 다른 쪽 모델로."""
+    first, other = ((args.fix_model, args.mt_model) if role == "fix"
+                    else (args.mt_model, args.fix_model))
+    try:
+        return resolve_model(first)
+    except RuntimeError:
+        return resolve_model(other)
+
+
+def get_llm(args, role: str):
+    """필요한 LLM을 올린다. 다른 모델이 올라와 있으면 먼저 내려 메모리를 비움 (16GB Mac)."""
+    global _llm, _llm_path
     from translate import Translator
 
-    if _translator is None:
-        mt = resolve_model(args.mt_model)
-        print(f"  번역 모델 로드: {mt.name} (오프라인)")
-        emit(stage="load_mt", p=0)
-        _translator = Translator(mt, gpu=args.gpu)
-    return _translator
+    path = llm_path(args, role)
+    if _llm is not None and _llm_path == path:
+        return _llm
+    if _llm is not None:
+        import gc
+        import mlx.core as mx
+        # 호출한 쪽 지역 변수(fixer 등)가 Translator를 붙잡고 있어도 가중치·캐시는 풀리게 직접 비움
+        _llm.model = _llm.tok = None
+        _llm._prefix.clear()
+        _llm = None
+        gc.collect()
+        mx.clear_cache()
+    print(f"  {'교정' if role == 'fix' else '번역'} 모델 로드: {path.name} (오프라인)")
+    emit(stage="load_mt", p=0)
+    _llm, _llm_path = Translator(path, gpu=args.gpu), path
+    return _llm
 
 
 def translate_cues(cues: list[Cue], outdir: Path, stem: str, args, notes=None) -> None:
     from translate import Item, LINE_WIDTH, wrap_spaced
 
-    get_translator(args)
     glossary = load_dict(args.glossary)
     # 두 사람 대사가 든 자막은 화자별 문장을 따로 번역한 뒤 다시 합침
     items, owner = [], []
@@ -880,12 +904,13 @@ def translate_cues(cues: list[Cue], outdir: Path, stem: str, args, notes=None) -
 
     # 1) 문서 분석(1차 인식 때 했으면 재사용) → 소리가 같은 인식 오류만 원문에서 교정
     if not args.no_analyze:
+        fixer = get_llm(args, "fix")
         if notes is None:
             emit(stage="analyze", p=0)
-            notes = _translator.analyze([i.text for i in items], args.lang, args.prompt,
+            notes = fixer.analyze([i.text for i in items], args.lang, args.prompt,
                                         progress=lambda p: emit(stage="analyze", p=round(p, 3)))
         emit(stage="correct", p=0)
-        fixed = _translator.correct([i.text for i in items], args.lang, notes,
+        fixed = fixer.correct([i.text for i in items], args.lang, notes,
                                     progress=lambda p: emit(stage="correct", p=round(p, 3)))
         for it, t in zip(items, fixed):
             it.text = t
@@ -901,7 +926,7 @@ def translate_cues(cues: list[Cue], outdir: Path, stem: str, args, notes=None) -
             continue
         t0 = time.time()
         emit(stage=f"translate:{dst}", p=0)
-        texts = _translator.translate(
+        texts = get_llm(args, "mt").translate(
             items, args.lang, dst, args.prompt, glossary, notes=notes, review=not args.no_review,
             progress=lambda p, dst=dst: emit(stage=f"translate:{dst}", p=round(p, 3)))
         width = LINE_WIDTH.get(dst, 21)
@@ -922,7 +947,10 @@ def main() -> None:
     ap.add_argument("--prompt", help="고유명사/용어 힌트 (예: '登場人物: 田中、佐藤')")
     ap.add_argument("--dict", help="교정 사전 파일 (한 줄에 '틀린말=바른말')")
     ap.add_argument("--translate", "-t", help="번역 자막도 생성 (예: en,ko)")
-    ap.add_argument("--mt-model", default=DEFAULT_MT_MODEL, help="번역용 LLM (models/ 아래)")
+    ap.add_argument("--mt-model", default=DEFAULT_MT_MODEL,
+                    help="번역용 LLM (models/ 아래, 없으면 --fix-model 사용)")
+    ap.add_argument("--fix-model", default=DEFAULT_FIX_MODEL,
+                    help="문서 분석·원문 교정용 LLM (models/ 아래, 없으면 --mt-model 사용)")
     ap.add_argument("--glossary", help="번역 용어집 (한 줄에 '원어=번역어')")
     ap.add_argument("--fix-source", action="store_true",
                     help="번역 없이도 문서 분석·2차 인식·원문 교정을 함 (번역할 때는 항상 함)")

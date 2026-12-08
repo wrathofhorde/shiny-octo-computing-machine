@@ -19,7 +19,10 @@ let scriptURL = engineDir.appendingPathComponent("jsub/jsub.py")
 let modelsDir = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/자막 생성기/models")
 let asrModel = "whisper-large-v3-turbo"
+/// 문서 분석·원문 교정용 (번역에도 씀, 번역 전용 모델이 없을 때)
 let mtModel = "Qwen3.5-9B-4bit"
+/// 번역 전용 (있으면 번역은 이 모델로)
+let translateModel = "Index-Translate-9B-4bit"
 
 func modelExists(_ name: String) -> Bool {
     FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent(name).appendingPathComponent("config.json").path)
@@ -150,7 +153,7 @@ final class SubtitleModel: ObservableObject {
         return nil
     }
     /// 번역 모델이 없으면 번역 옵션을 끔
-    var hasMTModel: Bool { modelExists(mtModel) }
+    var hasMTModel: Bool { modelExists(mtModel) || modelExists(translateModel) }
     /// 화자 구분 모델이 없으면 대화 구분 옵션을 끔
     var hasDiarModel: Bool {
         let d = modelsDir.appendingPathComponent("diarization")

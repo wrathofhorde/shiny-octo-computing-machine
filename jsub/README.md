@@ -2,14 +2,15 @@
 
 영상/음성에서 **인터넷 연결 없이** SRT / VTT / TXT 자막 파일을 만듭니다.
 Apple Silicon 전용 `mlx-whisper` + `whisper-large-v3-turbo` 사용.
-영어·한국어 번역 자막은 로컬 LLM(`mlx-lm` + `Qwen3.5-9B-4bit`)으로 만듭니다.
+영어·한국어 번역 자막은 로컬 LLM(`mlx-lm`)으로 만듭니다: 인식 결과 분석·교정은 `Qwen3.5-9B-4bit`, 번역은 번역 전용 `Index-Translate-9B-4bit`.
 
 ## 설치 (최초 1회만 인터넷 필요)
 ```bash
 uv sync
 # 모델은 ~/Library/Application Support/자막 생성기/models 에 저장 (앱과 명령줄 공용)
 uv run python download_model.py                       # whisper-large-v3-turbo (~1.5GB)
-uv run python download_model.py Qwen3.5-9B-4bit       # 번역용 LLM (~6GB)
+uv run python download_model.py Qwen3.5-9B-4bit       # 분석·교정용 LLM (~6GB, 번역 전용 모델이 없으면 번역도)
+uv run python download_model.py Index-Translate-9B-4bit  # 번역 전용 LLM (원본 ~19GB를 받아 4bit로 변환 → ~4.7GB)
 uv run python download_model.py diarization           # 대화 구분(화자 구분)용 (~34MB)
 uv run python download_model.py whisper-large-v3-mlx  # (선택) 더 정확하지만 느린 모델
 ```
@@ -23,8 +24,8 @@ uv run python download_model.py whisper-large-v3-mlx  # (선택) 더 정확하�
 - **CPU 상한** (기본 50%): 계산 스레드를 전체 코어의 정한 비율 이내로 제한하고, 낮은 우선순위로 실행해 다른 앱에 양보
 - 음성 언어, 번역(영어/한국어), 대화 구분, CPU 상한, 형식(SRT / SRT+VTT), "넣으면 바로 시작" 설정은 기억됨
 - **엔진 내장** (독립 파이썬 + mlx·PyAV·sherpa-onnx 등, 약 0.7GB): Homebrew·ffmpeg·외장 SSD 없이 동작
-- **모델은 분리**: `~/Library/Application Support/자막 생성기/models` (약 7.1GB)
-  - `whisper-large-v3-turbo` 필수, `Qwen3.5-9B-4bit` 있으면 번역, `diarization` 있으면 대화 구분 사용 가능
+- **모델은 분리**: `~/Library/Application Support/자막 생성기/models` (약 11.8GB)
+  - `whisper-large-v3-turbo` 필수, `Qwen3.5-9B-4bit` 있으면 번역·정밀 모드, `Index-Translate-9B-4bit` 있으면 번역 품질 향상, `diarization` 있으면 대화 구분 사용 가능
   - 다른 Mac으로 옮길 때: 앱 + 이 models 폴더만 복사
 
 앱 다시 빌드/설치: `app/build.sh install` (엔진은 `app/build/engine`에 캐시, uv.lock 변경 시 재생성)
@@ -73,6 +74,11 @@ VLC·IINA·mpv·Plex·Infuse 등 대부분의 플레이어가 자동 인식해 *
 
 대신 느려짐: Tenji 3분 영상 + 영어·한국어 번역이 약 1분 20초 → 3분 40초. 끄려면 앱에서 「정밀」 해제 (`--no-analyze --no-review`).
 
+### 모델을 나눠 쓰는 이유
+번역 전용 `Index-Translate-9B`(Qwen3.5-9B 기반)는 번역이 훨씬 자연스럽지만(「声をかけて」→ 말을 걸어, 지미 웨일스…),
+일본어 인식 오류 찾기(県→ケン)는 못 하고 멀쩡한 문장을 지우기도 해서 분석·교정은 Qwen이 맡습니다.
+메모리(16GB) 때문에 두 모델을 동시에 올리지 않고, 교정이 끝나면 Qwen을 내리고 번역 모델을 올립니다.
+
 ### 품질 측정
 ```bash
 uv run python eval/make_tts.py                          # 평가용 TTS 음성 생성 (samples/names_ja.wav)
@@ -108,7 +114,8 @@ CER(글자 오류율), 이름·용어 정답률, 구두점 위치 F1, 대화 섞
 | `--model` | whisper-large-v3-turbo | `models/` 아래 모델 이름 |
 | `-t`, `--translate` | — | 번역 자막 언어 (예: `en,ko`) |
 | `--glossary` | — | 번역 용어집 파일 (`원어=번역어`) |
-| `--mt-model` | Qwen3.5-9B-4bit | 번역용 LLM (`models/` 아래) |
+| `--mt-model` | Index-Translate-9B-4bit | 번역용 LLM (`models/` 아래, 없으면 `--fix-model`) |
+| `--fix-model` | Qwen3.5-9B-4bit | 문서 분석·원문 교정용 LLM (없으면 `--mt-model`) |
 | `--fix-source` | off | 번역 없이도 정밀 모드(문서 분석·2차 인식·원문 교정) |
 | `--no-analyze` | off | 정밀 모드 끄기 (빠름) |
 | `--no-rescan` | off | 2차 인식만 건너뛰기 |
