@@ -23,6 +23,32 @@ enum Codec: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// 해상도: 짧은 변을 720으로 줄이거나, 원본 크기 그대로 두기
+enum Resize: String, CaseIterable, Identifiable {
+    case p720 = "720p로 줄이기"
+    case keep = "원본 해상도 유지"
+    var id: String { rawValue }
+}
+
+/// 화질 개선: 오래되거나 노이즈가 많은 영상용 필터 (해상도는 바꾸지 않음)
+/// 인터레이스(가로 줄무늬) 프레임은 개선을 켜면 자동으로 디인터레이스한다
+enum Enhance: String, CaseIterable, Identifiable {
+    case off = "화질 개선 끄기"
+    case light = "화질 개선: 약하게"
+    case medium = "화질 개선: 보통"
+    case strong = "화질 개선: 강하게"
+    var id: String { rawValue }
+    /// 크기 조절 뒤에 거는 필터: 노이즈 제거 → 밴딩(줄무늬) 완화 → 약한 샤프닝
+    var filter: String? {
+        switch self {
+        case .off: return nil
+        case .light: return "hqdn3d=2:1.5:3:2.5"
+        case .medium: return "hqdn3d=4:3:6:4.5,gradfun=1.2:16,cas=0.2"
+        case .strong: return "hqdn3d=6:4.5:9:7,gradfun=1.5:16,cas=0.3"
+        }
+    }
+}
+
 let cpuCores = max(1, ProcessInfo.processInfo.activeProcessorCount)
 
 /// CPU 사용 제한: ffmpeg가 쓰는 스레드 수를 코어 수의 비율로 제한
@@ -89,8 +115,9 @@ struct VideoItem: Identifiable {
     var startedAt: Date?
     var elapsed: Double = 0   // 변환에 걸린 시간(초)
 
-    var targetSize: (Int, Int)? {
+    func targetSize(_ resize: Resize) -> (Int, Int)? {
         guard let i = info, i.width > 0, i.height > 0 else { return nil }
+        if resize == .keep { return (i.width, i.height) }
         func even(_ v: Double) -> Int { max(2, Int((v / 2).rounded()) * 2) }
         if i.width >= i.height {
             let h = min(targetShortSide, i.height)
@@ -118,6 +145,12 @@ final class ConverterModel: ObservableObject {
     }
     @Published var cpuLimit: CPULimit = CPULimit(rawValue: UserDefaults.standard.integer(forKey: "cpuLimit")) ?? .full {
         didSet { UserDefaults.standard.set(cpuLimit.rawValue, forKey: "cpuLimit") }
+    }
+    @Published var resize: Resize = Resize(rawValue: UserDefaults.standard.string(forKey: "resize") ?? "") ?? .p720 {
+        didSet { UserDefaults.standard.set(resize.rawValue, forKey: "resize") }
+    }
+    @Published var enhance: Enhance = Enhance(rawValue: UserDefaults.standard.string(forKey: "enhance") ?? "") ?? .off {
+        didSet { UserDefaults.standard.set(enhance.rawValue, forKey: "enhance") }
     }
 
     let ffmpegPath = findTool("ffmpeg")
@@ -353,7 +386,13 @@ final class ConverterModel: ObservableObject {
     private func buildArgs(_ item: VideoItem, out: URL) -> [String] {
         let s = targetShortSide
         // 가로/세로 영상 모두 짧은 변을 720으로 (원본이 더 작으면 그대로)
-        let scale = "scale='if(gte(iw,ih),-2,trunc(min(\(s),iw)/2)*2)':'if(gte(iw,ih),trunc(min(\(s),ih)/2)*2,-2)'"
+        var filters: [String] = []
+        // 디인터레이스는 크기를 바꾸기 전에 (인터레이스로 표시된 프레임만 처리)
+        if enhance != .off { filters.append("bwdif=deint=interlaced") }
+        if resize == .p720 {
+            filters.append("scale='if(gte(iw,ih),-2,trunc(min(\(s),iw)/2)*2)':'if(gte(iw,ih),trunc(min(\(s),ih)/2)*2,-2)'")
+        }
+        if let f = enhance.filter { filters.append(f) }
         let n = cpuLimit.threads
         var a = ["-hide_banner", "-nostdin", "-y", "-v", "error"]
         if let n { a += ["-threads", "\(n)", "-filter_threads", "\(n)"] }  // 디코더/필터 스레드
@@ -361,8 +400,8 @@ final class ConverterModel: ObservableObject {
         a += ["-hwaccel", "videotoolbox",
               "-i", item.url.path,
               "-map", "0:v:0", "-map", "0:a:0?",
-              "-map_metadata", "0",
-              "-vf", scale]
+              "-map_metadata", "0"]
+        if !filters.isEmpty { a += ["-vf", filters.joined(separator: ",")] }
         switch codec {
         case .h264:
             a += ["-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p"]
@@ -483,6 +522,7 @@ final class ConverterModel: ObservableObject {
 
 struct ItemRow: View {
     let item: VideoItem
+    let resize: Resize
     let canRemove: Bool
     let onRemove: () -> Void
 
@@ -562,7 +602,7 @@ struct ItemRow: View {
         var parts: [String] = []
         if let i = item.info, i.width > 0 {
             var res = "\(i.width)×\(i.height)"
-            if let t = item.targetSize, t.0 != i.width || t.1 != i.height { res += " → \(t.0)×\(t.1)" }
+            if let t = item.targetSize(resize), t.0 != i.width || t.1 != i.height { res += " → \(t.0)×\(t.1)" }
             parts.append(res)
             if i.duration > 0 { parts.append(formatDuration(i.duration)) }
         } else {
@@ -588,7 +628,9 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                         Text("동영상 파일이나 폴더를 여기로 끌어다 놓으세요")
                             .font(.title3)
-                        Text("짧은 변 기준 720p로 줄여서 원본과 같은 폴더에 \"파일이름(1).확장자\"로 저장합니다")
+                        Text(vm.resize == .p720
+                             ? "짧은 변 기준 720p로 줄여서 원본과 같은 폴더에 \"파일이름(1).확장자\"로 저장합니다"
+                             : "원본 해상도 그대로 원본과 같은 폴더에 \"파일이름(1).확장자\"로 저장합니다")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                         Button("파일 선택…") { vm.openPanel() }
@@ -599,7 +641,7 @@ struct ContentView: View {
                 } else {
                     List {
                         ForEach(vm.items) { item in
-                            ItemRow(item: item, canRemove: item.status != .converting) {
+                            ItemRow(item: item, resize: vm.resize, canRemove: item.status != .converting) {
                                 vm.remove(item.id)
                             }
                         }
@@ -656,6 +698,24 @@ struct ContentView: View {
                 .disabled(vm.isConverting)
                 .help("ffmpeg가 사용하는 스레드 수를 제한합니다 (다음 변환부터 적용)")
 
+                Picker("", selection: $vm.resize) {
+                    ForEach(Resize.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .disabled(vm.isConverting)
+
+                Picker("", selection: $vm.enhance) {
+                    ForEach(Enhance.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .disabled(vm.isConverting)
+                .help("오래되거나 노이즈가 많은 영상용: 노이즈·줄무늬를 줄이고 살짝 선명하게 합니다. 인터레이스 영상은 자동으로 디인터레이스합니다")
+
+                Spacer()
+            }
+            HStack(spacing: 10) {
                 Spacer()
 
                 Button("파일 추가…") { vm.openPanel() }
