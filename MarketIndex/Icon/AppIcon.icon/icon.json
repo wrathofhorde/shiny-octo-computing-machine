@@ -1,19 +1,41 @@
 {
   "fill" : {
-    "solid" : "srgb:0.78000,0.58000,0.05000,1.00000"
+    "linear-gradient" : [
+      "srgb:0.20392,0.22745,0.27451,1.00000",
+      "srgb:0.04706,0.05490,0.07059,1.00000"
+    ]
   },
   "groups" : [
     {
       "layers" : [
         {
-          "image-name" : "glyph.png",
-          "name" : "glyph"
+          "image-name" : "gold.png",
+          "name" : "gold"
         }
       ],
       "shadow" : {
         "kind" : "neutral",
+        "opacity" : 0.6
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0.5
+      }
+    },
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "back.png",
+          "name" : "back"
+        }
+      ],
+      "shadow" : {
+        "kind" : "none",
         "opacity" : 0.5
       },
+      "specular" : false,
       "translucency" : {
         "enabled" : false,
         "value" : 0.5

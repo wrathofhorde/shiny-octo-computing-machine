@@ -13,10 +13,13 @@ swiftc -O -swift-version 5 -parse-as-library \
   -lsqlite3 Sources/main.swift
 
 # 앱 아이콘: macOS 26 형식(.icon)을 actool로 컴파일 → Assets.car + 구형용 AppIcon.icns
-[[ -f Icon/AppIcon.icon/Assets/glyph.png ]] || swift Icon/make_icon.swift glyph Icon/AppIcon.icon/Assets/glyph.png
-xcrun actool Icon/AppIcon.icon --compile "$APP/Contents/Resources" \
+for layer in back gold; do
+  [[ -f Icon/AppIcon.icon/Assets/$layer.png ]] || swift Icon/make_icon.swift $layer Icon/AppIcon.icon/Assets/$layer.png
+done
+# actool 데몬은 다른 폴더 기준으로 상대 경로를 해석할 수 있어 절대 경로 사용
+xcrun actool "$PWD/Icon/AppIcon.icon" --compile "$PWD/$APP/Contents/Resources" \
   --app-icon AppIcon --platform macosx --minimum-deployment-target 14.0 --target-device mac \
-  --output-partial-info-plist build/icon-partial.plist >/dev/null
+  --output-partial-info-plist "$PWD/build/icon-partial.plist" >/dev/null
 rm -f build/icon-partial.plist
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
