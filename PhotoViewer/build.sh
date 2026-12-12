@@ -1,7 +1,8 @@
 #!/bin/zsh
 # 사진 보기 .app 빌드 스크립트
 set -e
-cd "$(dirname "$0")"
+cd "${0:A:h}"
+export PWD="$(pwd -P)"
 
 APP="build/사진 보기.app"
 rm -rf "$APP"
@@ -13,10 +14,10 @@ swiftc -O -swift-version 5 -parse-as-library \
   Sources/main.swift
 
 # 앱 아이콘: macOS 26 형식(.icon)을 actool로 컴파일 → Assets.car + 구형용 AppIcon.icns
-[[ -f Icon/AppIcon.icon/Assets/glyph.png ]] || swift Icon/make_icon.swift glyph Icon/AppIcon.icon/Assets/glyph.png
-xcrun actool Icon/AppIcon.icon --compile "$APP/Contents/Resources" \
+[[ -f Icon/AppIcon.icon/Assets/photo.png ]] || swift Icon/make_icon.swift Icon/AppIcon.icon/Assets
+xcrun actool "$PWD/Icon/AppIcon.icon" --compile "$PWD/$APP/Contents/Resources" \
   --app-icon AppIcon --platform macosx --minimum-deployment-target 14.0 --target-device mac \
-  --output-partial-info-plist build/icon-partial.plist >/dev/null
+  --output-partial-info-plist "$PWD/build/icon-partial.plist" >/dev/null
 rm -f build/icon-partial.plist
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
