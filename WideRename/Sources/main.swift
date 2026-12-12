@@ -338,7 +338,7 @@ final class Store {
 
         for unit in units {
             for i in unit.members {
-                let ext = items[i].url.pathExtension
+                let ext = items[i].url.pathExtension.lowercased()   // 확장자는 항상 소문자
                 let name = ext.isEmpty ? unit.stem : unit.stem + "." + ext
                 items[i].newName = name
                 items[i].used = unit.cap
