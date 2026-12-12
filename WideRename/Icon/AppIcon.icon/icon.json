@@ -1,23 +1,31 @@
 {
   "fill" : {
-    "solid" : "srgb:0.10000,0.52000,0.62000,1.00000"
+    "linear-gradient" : [
+      "srgb:0.36000,0.78000,0.98000,1.00000",
+      "srgb:0.05000,0.40000,0.92000,1.00000"
+    ]
   },
   "groups" : [
     {
       "layers" : [
-        {
-          "image-name" : "glyph.png",
-          "name" : "glyph"
-        }
+        { "glass" : false, "image-name" : "clock.png", "name" : "clock" }
       ],
-      "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.5
-      },
-      "translucency" : {
-        "enabled" : false,
-        "value" : 0.5
-      }
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    },
+    {
+      "layers" : [
+        { "glass" : false, "image-name" : "photo.png", "name" : "photo" }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    },
+    {
+      "layers" : [
+        { "image-name" : "back.png", "name" : "back" }
+      ],
+      "shadow" : { "kind" : "none", "opacity" : 0.5 },
+      "translucency" : { "enabled" : true, "value" : 0.4 }
     }
   ],
   "supported-platforms" : {

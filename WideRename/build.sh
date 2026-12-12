@@ -13,10 +13,10 @@ swiftc -O -swift-version 5 -parse-as-library \
 
 # (actool은 상주 프로세스가 다른 작업 폴더를 기억할 수 있어 절대 경로로 넘긴다)
 # 앱 아이콘: macOS 26 형식(.icon)을 actool로 컴파일 → Assets.car + 구형용 AppIcon.icns
-[[ -f Icon/AppIcon.icon/Assets/glyph.png ]] || swift Icon/make_icon.swift glyph Icon/AppIcon.icon/Assets/glyph.png
+[[ -f Icon/AppIcon.icon/Assets/photo.png ]] || swift Icon/make_icon.swift layers Icon/AppIcon.icon/Assets
 xcrun actool "$PWD/Icon/AppIcon.icon" --compile "$PWD/$APP/Contents/Resources" \
   --app-icon AppIcon --platform macosx --minimum-deployment-target 14.0 --target-device mac \
-  --output-partial-info-plist "$PWD/build/icon-partial.plist" >/dev/null
+  --output-partial-info-plist "$PWD/build/icon-partial.plist" >build/actool.log
 rm -f build/icon-partial.plist
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
