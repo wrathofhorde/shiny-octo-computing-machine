@@ -1,21 +1,41 @@
 {
   "fill" : {
-    "solid" : "srgb:0.05000,0.58000,0.55000,1.00000"
+    "automatic-gradient" : "srgb:0.14000,0.52000,0.95000,1.00000"
   },
   "groups" : [
     {
       "layers" : [
         {
-          "image-name" : "glyph.png",
-          "name" : "glyph"
+          "glass" : true,
+          "image-name" : "captions.png",
+          "name" : "captions"
         }
       ],
       "shadow" : {
         "kind" : "neutral",
         "opacity" : 0.5
       },
+      "specular" : true,
       "translucency" : {
         "enabled" : false,
+        "value" : 0.5
+      }
+    },
+    {
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "screen.png",
+          "name" : "screen"
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.3
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
         "value" : 0.5
       }
     }

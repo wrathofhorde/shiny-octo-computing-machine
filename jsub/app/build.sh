@@ -47,10 +47,14 @@ cp -R "$ENGINE_CACHE/python" "$APP/Contents/Resources/engine/python"
 cp "$JSUB_DIR/jsub.py" "$JSUB_DIR/translate.py" "$JSUB_DIR/reading.py" "$APP/Contents/Resources/engine/jsub/"
 
 # 앱 아이콘: macOS 26 형식(.icon)을 actool로 컴파일 → Assets.car + 구형용 AppIcon.icns
-[[ -f Icon/AppIcon.icon/Assets/glyph.png ]] || swift Icon/make_icon.swift glyph Icon/AppIcon.icon/Assets/glyph.png
-xcrun actool Icon/AppIcon.icon --compile "$APP/Contents/Resources" \
+for layer in screen captions; do
+  [[ -f Icon/AppIcon.icon/Assets/$layer.png ]] || swift Icon/make_icon.swift $layer Icon/AppIcon.icon/Assets/$layer.png
+done
+# 절대 경로로 넘김: actool은 떠 있는 백그라운드 프로세스가 처리해서, 상대 경로면 다른 폴더 기준으로 풀릴 수 있음
+HERE="$(pwd)"
+xcrun actool "$HERE/Icon/AppIcon.icon" --compile "$HERE/$APP/Contents/Resources" \
   --app-icon AppIcon --platform macosx --minimum-deployment-target 14.0 --target-device mac \
-  --output-partial-info-plist build/icon-partial.plist >/dev/null
+  --output-partial-info-plist "$HERE/build/icon-partial.plist" >/dev/null
 rm -f build/icon-partial.plist
 
 cat > "$APP/Contents/Info.plist" <<PLIST
