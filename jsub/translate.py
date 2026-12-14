@@ -317,12 +317,8 @@ class Translator:
             user.append(f"Summary of the earlier part: {notes.summary}\n")
         user.append("Transcript (one subtitle per line):")
         user += lines
-        user.append(
-            "\nRead the whole transcript and answer in exactly this format:\n"
-            "SUMMARY: <2-3 English sentences: topic, who speaks to whom, polite or casual tone>\n"
-            "TERMS:\n- <each person, place, organization, product, technical term, "
-            f"written correctly in {name}>\n"
-            "ERRORS:\n- <wrong text as it appears> => <correct text> (<reading of both>)\n"
+        head = "\n".join(user) + "\n"
+        rules = (
             "Rules for ERRORS:\n"
             "- Speech recognition mistakes SOUND THE SAME as the real words. The correct text "
             "must be pronounced the same (or almost the same) as the wrong text, e.g. "
@@ -336,7 +332,20 @@ class Translator:
             "- Keep each entry short (the wrong word plus at most a few characters around it), "
             "copied exactly as it appears.\n"
             "- Only list clear errors. Write '- none' if there are none.")
-        out = self._chat(system, "\n".join(user), max_tokens=900)
+        out = self._chat(system, head + (
+            "\nRead the whole transcript and answer in exactly this format:\n"
+            "SUMMARY: <2-3 English sentences: topic, who speaks to whom, polite or casual tone>\n"
+            "TERMS:\n- <each person, place, organization, product, technical term, "
+            f"written correctly in {name}>\n"
+            "ERRORS:\n- <wrong text as it appears> => <correct text> (<reading of both>)\n")
+            + rules, max_tokens=900)
+        if not re.search(r"(?im)^\s*ERRORS\s*:", out):
+            # 용어가 많은 구간은 용어 목록에서 글자 수가 다 차 ERRORS까지 못 감 → 오류만 따로 물음
+            out += "\nERRORS:\n" + self._chat(system, head + (
+                "\nRead the whole transcript and list only the speech-recognition errors, "
+                "one per line, nothing else:\n"
+                "- <wrong text as it appears> => <correct text> (<reading of both>)\n")
+                + rules, max_tokens=500)
         sec = ""
         for line in out.splitlines():
             line = line.strip()
