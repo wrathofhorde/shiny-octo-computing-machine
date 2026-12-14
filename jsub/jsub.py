@@ -736,18 +736,20 @@ def process(src: Path, args, model: Path | None) -> None:
         print(f"▶ {src.name}  ({dur/60:.1f}분)")
         emit(stage="extract", p=0, duration=dur)
         audio = load_audio(src)
-        segs = None  # 화자 구간 (2차 인식 때 재사용)
+        segs = None  # 화자 구간 = 말소리가 있는 구간 (빈 구간 재인식·2차 인식 때 재사용)
+
+        def speech() -> list[tuple[float, float, int]] | None:
+            nonlocal segs
+            if segs is None and diarization_models():
+                emit(stage="speakers", p=0)
+                t1 = time.time()
+                segs = diarize(audio, max(args.speakers, 0))
+                print(f"  화자 구분 ({time.time() - t1:.1f}초)")
+            return segs
 
         def to_cues(words: list[Word]) -> list[Cue]:
-            nonlocal segs
-            if args.speakers >= 0 and words:
-                if segs is None and diarization_models():
-                    emit(stage="speakers", p=0)
-                    t1 = time.time()
-                    segs = diarize(audio, args.speakers)
-                    print(f"  화자 구분 ({time.time() - t1:.1f}초)")
-                if segs:
-                    print(f"  화자 {assign_speakers(words, segs)}명")
+            if args.speakers >= 0 and words and speech():
+                print(f"  화자 {assign_speakers(words, segs)}명")
             return finalize(build_cues(words, args.max_chars, args.max_lines,
                                        args.max_dur, args.gap, args.min_chars), args)
 
@@ -756,6 +758,7 @@ def process(src: Path, args, model: Path | None) -> None:
             wp = whisper_prompt(args.lang, prompt)
             result = transcribe(audio, model, args.lang, wp, args.verbose)
             words = collect_words(result, args.lang, wp)
+            words = fill_gaps(audio, model, args, words, speech(), dur)
             return result, words, to_cues(words)
 
         result, words, cues = recognize(args.prompt)
@@ -817,12 +820,67 @@ def rescan_regions(cues: list[Cue], targets: list[tuple[str, list[str]]],
     return [(a, b) for a, b in merged]
 
 
+GAP_MIN_SPEECH = 1.0   # 자막이 없는데 말소리가 이만큼(초) 넘게 있으면 다시 인식
+GAP_NO_VAD = 12.0      # 말소리 구간을 모를 때(화자 구분 모델 없음): 이보다 긴 빈 구간을 다시 인식
+
+
+def speech_gaps(words: list[Word], speech: list[tuple[float, float, int]] | None,
+                dur: float) -> list[tuple[float, float]]:
+    """말소리는 있는데 인식된 단어가 없는 구간. 앞뒤 여유를 붙여 합친다."""
+    covered = sorted((w.start - 0.5, w.end + 0.5) for w in words)
+    if speech is None:  # 말소리 구간을 모르면 단어 사이 긴 빈 구간
+        edges = [0.0] + [x for c in covered for x in c] + [dur or (covered[-1][1] if covered else 0)]
+        cands = [(edges[i], edges[i + 1]) for i in range(0, len(edges) - 1, 2)
+                 if edges[i + 1] - edges[i] >= GAP_NO_VAD]
+    else:
+        cands = []
+        for a, b, _ in speech:
+            cur = a
+            for ca, cb in covered:
+                if cb <= cur or ca >= b:
+                    continue
+                if ca > cur:
+                    cands.append((cur, ca))
+                cur = max(cur, cb)
+            if cur < b:
+                cands.append((cur, b))
+    merged: list[list[float]] = []
+    for a, b in sorted(cands):
+        if merged and a <= merged[-1][1] + 1.0:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(max(0.0, a - RESCAN_PAD), b + RESCAN_PAD) for a, b in merged
+            if b - a >= GAP_MIN_SPEECH]
+
+
+def fill_gaps(audio, model: Path, args, words: list[Word],
+              speech: list[tuple[float, float, int]] | None, dur: float) -> list[Word]:
+    """구두점 예문 힌트를 주면 음악·효과음이 깔린 30초 구간을 Whisper가 통째로 비워 대사가
+    사라진다. 말소리가 있는데 자막이 빈 구간만 힌트 없이 다시 인식해 채운다."""
+    regions = speech_gaps(words, speech, dur)
+    if not regions:
+        return words
+    t1 = time.time()
+    # 말소리 부분만 잘라 주면 구두점 힌트를 줘도 대개 받아 적음 → 먼저 힌트를 넣고(、。로 자막이
+    # 자연스럽게 나뉨), 그래도 빈 곳만 힌트 없이
+    new = rescan(audio, model, args, words, regions, args.prompt)
+    left = speech_gaps(new, speech, dur)
+    if left:
+        new = rescan(audio, model, args, new, left, None, style=False)
+    added = len(new) - len(words)
+    span = sum(b - a for a, b in regions)
+    print(f"  빈 구간 재인식: {len(regions)}구간 {span:.0f}초 → 단어 {added:+d} ({time.time() - t1:.1f}초)")
+    return new
+
+
 def rescan(audio, model: Path, args, words: list[Word], regions: list[tuple[float, float]],
-           prompt: str) -> list[Word]:
-    """골라낸 구간만 힌트를 넣어 다시 인식하고, 그 구간의 단어를 바꿔 끼운다."""
+           prompt: str | None, style: bool = True) -> list[Word]:
+    """골라낸 구간만 힌트를 넣어 다시 인식하고, 그 구간의 단어를 바꿔 끼운다.
+    style=False면 구두점 예문 힌트도 넣지 않음 (빈 구간 채우기)."""
     global ASR_SPAN
     emit(stage="asr", p=0)
-    wp = whisper_prompt(args.lang, prompt)
+    wp = whisper_prompt(args.lang, prompt) if style else prompt
     total = sum(b - a for a, b in regions) or 1.0
     done = 0.0
     out = list(words)
@@ -835,7 +893,9 @@ def rescan(audio, model: Path, args, words: list[Word], regions: list[tuple[floa
             lo, hi = a + RESCAN_PAD / 2, b - RESCAN_PAD / 2
             new = [w for w in collect_words(res, args.lang, wp, offset=a)
                    if lo <= (w.start + w.end) / 2 < hi]
-            out = [w for w in out if not (lo <= (w.start + w.end) / 2 < hi)] + new
+            old = [w for w in out if lo <= (w.start + w.end) / 2 < hi]
+            if new or not old:  # 다시 인식했는데 비어 버리면 (힌트 탓에 구간을 건너뜀) 원래 단어 유지
+                out = [w for w in out if not (lo <= (w.start + w.end) / 2 < hi)] + new
             done += b - a
     finally:
         ASR_SPAN = (0.0, 1.0)
