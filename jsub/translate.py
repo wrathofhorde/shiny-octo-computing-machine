@@ -59,6 +59,7 @@ CTX_PREV = 6      # 앞 문맥 (원문 → 번역)
 CTX_NEXT = 4      # 뒤 문맥 (원문만, 번역하지 않음)
 ANALYZE_CHUNK = 150  # 문서 분석 때 한 번에 읽는 자막 수
 FIX_BATCH = 15    # 원문 교정 때 한 번에 보는 자막 수
+ERRORS_CHUNK = 40  # 분석 답이 끊겨 인식 오류만 따로 물을 때 한 번에 읽는 자막 수
 
 
 @dataclass
@@ -154,7 +155,10 @@ class Translator:
                  for cls, st in snap]
         return cache, ids[len(pre):]
 
-    def _chat(self, system: str, user: str, max_tokens: int, temp: float | None = None) -> str:
+    def _chat(self, system: str, user: str, max_tokens: int, temp: float | None = None,
+              stop_repeat: bool = False) -> str:
+        """self.truncated: 방금 답이 글자 수 제한(max_tokens)에 걸려 끊겼는지.
+        stop_repeat: 목록형 답에서 같은 줄이 되풀이되기 시작하면(헛돎) 거기서 멈춤."""
         from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_sampler
 
@@ -173,10 +177,19 @@ class Translator:
         hit = self._prefix_cache(prompt, user)
         if hit is not None:
             kw["prompt_cache"], prompt = hit
+        self.truncated = False
         for r in stream_generate(self.model, self.tok, prompt=prompt, max_tokens=max_tokens,
                                  sampler=sampler, prefill_step_size=256, **kw):
             parts.append(r.text)
+            self.truncated = r.finish_reason == "length"
             self.throttle.tick()
+            if stop_repeat and "\n" in r.text:
+                done = [l.strip() for l in "".join(parts).split("\n")[:-1] if l.strip()]
+                if len(done) != len(set(done)):
+                    done = list(dict.fromkeys(done))
+                    parts = ["\n".join(done) + "\n"]
+                    self.truncated = False
+                    break
         return re.sub(r"<think>.*?</think>", "", "".join(parts), flags=re.S).strip()
 
     # ------------------------------------------------------------ 1. 문서 분석 + 원문 교정
@@ -339,17 +352,35 @@ class Translator:
             f"written correctly in {name}>\n"
             "ERRORS:\n- <wrong text as it appears> => <correct text> (<reading of both>)\n")
             + rules, max_tokens=900)
-        if not re.search(r"(?im)^\s*ERRORS\s*:", out):
-            # 용어가 많은 구간은 용어 목록에서 글자 수가 다 차 ERRORS까지 못 감 → 오류만 따로 물음
-            out += "\nERRORS:\n" + self._chat(system, head + (
-                "\nRead the whole transcript and list only the speech-recognition errors, "
-                "one per line, nothing else:\n"
-                "- <wrong text as it appears> => <correct text> (<reading of both>)\n")
-                + rules, max_tokens=500)
+        body = "".join(lines)
+        m = re.search(r"(?im)^\s*ERRORS\s*:", out)
+        # 다시 묻는 경우: ERRORS 칸이 아예 없거나, 답의 절반을 넘겨서야 시작했는데 글자 수 제한에 끊김
+        # (짧은 영상도 ERRORS를 장황하게 쓰다 끊기곤 하는데, 그때는 앞에서부터 충분히 본 것이라 그대로 씀)
+        if not m or (self.truncated and m.start() > len(out) // 2):
+            # 용어가 많은 구간은 용어 목록에서 글자 수가 다 차 ERRORS를 못 쓰거나 쓰다가 끊김
+            # → 끊긴 마지막 줄은 버리고, 오류만 작은 구간으로 나눠 따로 물음
+            # (한꺼번에 물으면 첫 문장만 되풀이하다 끝나서 하나도 못 찾음)
+            if self.truncated:
+                out = out[:out.rfind("\n") + 1] if "\n" in out else ""
+            m = re.search(r"(?im)^\s*SUMMARY\s*:\s*(.+)$", out)
+            topic = f"Topic: {m.group(1).strip()}\n" if m else ""
+            out += "\nRETRY:\n"
+            for s in range(0, len(lines), ERRORS_CHUNK):
+                part = lines[s:s + ERRORS_CHUNK]
+                out += self._chat(system, topic + (
+                    f"Background info from the user: {hint}\n" if hint else "")
+                    + "Transcript (one subtitle per line):\n" + "\n".join(part) + "\n"
+                    "\nList only the speech-recognition errors in this transcript, "
+                    "one per line, nothing else:\n"
+                    "- <wrong text as it appears> => <correct text> (<reading of both>)\n"
+                    + rules, max_tokens=400, stop_repeat=True)
+                if self.truncated:  # 끊긴 마지막 줄은 버림
+                    out = out[:out.rfind("\n") + 1]
+                out += "\n"
         sec = ""
         for line in out.splitlines():
             line = line.strip()
-            m = re.match(r"^(SUMMARY|TERMS|ERRORS)\s*:\s*(.*)$", line, re.I)
+            m = re.match(r"^(SUMMARY|TERMS|ERRORS|RETRY)\s*:\s*(.*)$", line, re.I)
             if m:
                 sec = m.group(1).upper()
                 if sec == "SUMMARY" and m.group(2):
@@ -362,14 +393,22 @@ class Translator:
                 t = re.split(r"\s*[(（:=|]", item)[0].strip()
                 if t and t not in notes.terms:
                     notes.terms.append(t)
-            elif sec == "ERRORS" and "=>" in item:
+            elif sec in ("ERRORS", "RETRY") and "=>" in item:
                 a, b = (x.strip().strip("「」\"'") for x in item.split("=>", 1))
                 b = re.split(r"\s*[(（|]", b)[0].strip()
-                # 실제로 원문에 있는 것만, 너무 긴 것(문장 고쳐 쓰기)은 제외
-                if a and b and a != b and len(a) <= 15 and any(a in l for l in lines) \
-                        and (a, b) not in notes.errors:
+                # 나눠서 다시 물은 답은 멀쩡한 말을 가타카나로 바꿔 적는 일이 잦음(羽田空港 => ハネダ空港)
+                # → 한자를 가타카나로 바꾸는 교정은 그 가타카나 말이 본문에 실제로 나올 때만 (県 => ケン)
+                if sec == "RETRY" and _kanji_to_kana(a, b) and _changed_word(a, b) not in body:
+                    continue
+                if sec == "RETRY" and _kana_fold(a) == _kana_fold(b):  # ドラえもん => ドラエモン
+                    continue
+                # 실제로 원문에 있는 것만, 너무 긴 것(문장 고쳐 쓰기)·공백만 다른 것은 제외
+                if a and b and re.sub(r"\s", "", a) != re.sub(r"\s", "", b) and len(a) <= 15 \
+                        and any(a in l for l in lines) and (a, b) not in notes.errors:
                     if src == "ja":
                         b = _reconcile(a, b)
+                    if b == a:
+                        continue
                     if b and (src != "ja" or same_sound_edit(a, b)):
                         notes.errors.append((a, b))
                     else:  # 소리가 다르면 인식 오류가 아니라 고쳐 쓰기 → 버림
@@ -393,10 +432,10 @@ class Translator:
             "and write the correct term (the same term if it is already correct). "
             f"Output exactly {len(lines)} lines as '[n] term', nothing else.\n" + "\n".join(lines),
             max_tokens=30 * len(lines) + 30)
-        got = _numbered(out)
+        got = _numbered(out) or _numbered(out, loose=True)
         for n, a in enumerate(list(notes.terms), 1):
             b = re.split(r"\s*[(（|]", got.get(n, ""))[0].strip().strip("「」\"'")
-            if b and a != b and same_sound_edit(a, b):
+            if b and re.sub(r"\s", "", a) != re.sub(r"\s", "", b) and same_sound_edit(a, b):
                 notes.terms[n - 1] = b
                 if (a, b) not in notes.errors:
                     notes.errors.append((a, b))
@@ -429,7 +468,8 @@ class Translator:
         for n, i in enumerate(idx, 1):
             new = got.get(n, "")
             # 원문과 많이 다르거나 소리가 달라지면 고쳐 쓴 것이므로 버림
-            if (new and new != texts[i] and SequenceMatcher(None, texts[i], new).ratio() >= 0.6
+            if (new and re.sub(r"\s", "", new) != re.sub(r"\s", "", texts[i])
+                    and SequenceMatcher(None, texts[i], new).ratio() >= 0.6
                     and (src != "ja" or same_sound_edit(texts[i], new))):
                 texts[i] = new
                 changed += 1
@@ -686,6 +726,15 @@ def _reconcile(a: str, b: str) -> str:
     return c if c != b and same_sound_edit(a, c) else b
 
 
+def _kanji_to_kana(a: str, b: str) -> bool:
+    """a → b 가 한자를 가타카나로 바꿔 적는 교정인지 (県 → ケン, 羽田 → ハネダ)."""
+    kata = re.compile(r"^[\u30a1-\u30fa\u30fc]+$")
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "replace" and _KANJI_CH.search(a[i1:i2]) and kata.match(b[j1:j2]):
+            return True
+    return False
+
+
 def _changed_word(a: str, b: str) -> str:
     """(県は思い出しました, ケンは思い出しました) → ケン, (展示ブロック, 点字ブロック) → 点字ブロック:
     바뀐 부분을 한자·가타카나 단어 경계까지 넓혀 돌려줌."""
@@ -757,6 +806,7 @@ def term_variants(texts: list[str], terms: list[str]) -> list[tuple[str, str]]:
     body = "".join(texts)
     found: list[tuple[str, str]] = []
     for term in terms:
+        others = [o for o in terms if o != term]
         L = len(term)
         if L < 3 or term not in body or not _KANJI_CH.search(term):
             continue
@@ -768,16 +818,23 @@ def term_variants(texts: list[str], terms: list[str]) -> list[tuple[str, str]]:
                     continue
                 if sum(a == b for a, b in zip(w, term)) * 2 < L or not _KANJI_CH.search(w):
                     continue
+                # 다른 용어로 이미 올라 있는 표기는 별개의 말 (徳川家康 ≠ 徳川家光: 康·光 둘 다 こう로
+                # 읽을 수 있어 소리 비교만으로는 같은 말로 보임)
+                if any(w in o for o in others):
+                    continue
                 seen.add(w)
                 if same_sound_edit(w, term):
                     found.append((w, term))
     return found
 
 
-def _numbered(out: str) -> dict[int, str]:
+def _numbered(out: str, loose: bool = False) -> dict[int, str]:
+    """'[n] 내용' 줄들을 {n: 내용}으로. loose면 대괄호 없는 'n 내용', 'n. 내용', 'n) 내용'도 읽음
+    (줄이 많으면 모델이 대괄호를 빼먹음)."""
     got: dict[int, str] = {}
+    pat = r"^\s*\[?(\d+)(?:\]|[.)]\s|\s)\s*(.*)$" if loose else r"^\s*\[(\d+)\]\s*(.*)$"
     for line in out.splitlines():
-        m = re.match(r"^\s*\[(\d+)\]\s*(.*)$", line)
+        m = re.match(pat, line)
         if m and m.group(2).strip():
             got.setdefault(int(m.group(1)), m.group(2).strip())
     return got
