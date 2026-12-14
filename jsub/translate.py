@@ -25,6 +25,35 @@ STYLE = {
           "반말이면 반말로. 일본 인명·지명은 국립국어원 외래어 표기법에 맞게 한글로.",
 }
 
+# 일본어는 주어를 자주 생략 → 번역 모델이 '저는/제'를 지어 넣어 시점이 바뀌는 오역이 잦음
+PERSPECTIVE = {
+    "ko": "Japanese often leaves out the subject. Never add a subject or possessive the source "
+          "does not imply. Do not write 저/제/나/내 (I, my) unless the source has a first-person "
+          "word (私, 僕, 俺, 自分...) or the line is clearly the speaker talking about themself. "
+          "こちらは X means 'this is X' (이쪽은 X), introducing someone else. "
+          "XさんのY / XのY keeps X (e.g. ケンの国 → 켄의 나라, not 제 나라). "
+          "Idioms: 声をかける = 말을 걸다 (not 소리치다), 手を貸す = 도와주다, "
+          "気にする = 신경 쓰다, 国へ帰る (said of a foreigner) = 고국으로 돌아가다.",
+    "en": "Japanese often leaves out the subject. Never add a subject or possessive the source "
+          "does not imply; do not write I/my unless the source has a first-person word or the "
+          "line is clearly the speaker talking about themself. こちらは X means 'this is X'.",
+}
+NARRATOR_RULE = {
+    "ko": "Most lines are a narrator talking ABOUT the people in the video. When the subject is "
+          "left out, it is usually the person being described, not the narrator: use that "
+          "person's name (or leave the subject out), never 저/제.",
+    "en": "Most lines are a narrator talking ABOUT the people in the video. When the subject is "
+          "left out, it is usually the person being described: use their name or he/she, never I.",
+}
+TONE_RULE = {
+    ("ko", "polite"): "말투 통일: 정중한 줄은 모두 해요체(~요)로 끝낸다. '~습니다'와 섞지 말 것. "
+                      "명사로 끝나는 원문(〜に感動, 〜可能)도 '감동했어요', '이해할 수 있어요'처럼 자연스럽게 맺는다.",
+    ("ko", "casual"): "말투 통일: 원문이 반말이므로 반말로 맞춘다. 명사로 끝나는 원문은 그대로 짧게 끝내도 된다.",
+}
+# 원문에 1인칭이 없는데 번역에 1인칭이 생긴 줄을 찾는 데 씀
+JA_FIRST_PERSON = re.compile(r"私|僕|ぼく|俺|おれ|わたし|あたし|自分|うち|我|われ|わし")
+KO_FIRST_PERSON = re.compile(r"(?:^|[\s,\"'(])(?:저는|저도|저를|저의|저에게|제가|제|나는|나도|내가|내|나의|저희|우리)(?=[\s,.!?]|$)")
+
 BATCH = int(os.environ.get("JSUB_MT_BATCH", "20"))  # 한 번에 번역·검수할 자막 수
 CTX_PREV = 6      # 앞 문맥 (원문 → 번역)
 CTX_NEXT = 4      # 뒤 문맥 (원문만, 번역하지 않음)
@@ -46,6 +75,9 @@ class Notes:
     terms: list[str] = field(default_factory=list)          # 원문 표기 (교정 후)
     errors: list[tuple[str, str]] = field(default_factory=list)  # (틀린 말, 바른 말)
     rejected: list[tuple[str, str]] = field(default_factory=list)  # 소리가 달라 버린 후보
+    voice: str = ""       # 누가 말하는지 (해설자가 켄을 3인칭으로 소개 등)
+    narrator: bool = False  # 대부분 해설자가 말함 → 원문에 없는 1인칭(저/제)은 오역
+    tone: str = ""        # polite / casual / mixed
 
 
 class Throttle:
@@ -162,8 +194,13 @@ class Translator:
                 progress((k + 1) / len(chunks))
         if src == "ja" and notes.terms:
             self._check_terms(texts, notes)
+        if src == "ja":
+            notes.tone = ja_tone(texts)
+            self._voice(texts, notes)
         log(f"  문서 분석: 용어 {len(notes.terms)}개, 인식 오류 후보 {len(notes.errors)}개 "
             f"({time.time() - t0:.0f}s)")
+        if notes.voice:
+            log(f"    화자: {notes.voice} (해설={'예' if notes.narrator else '아니오'}, 말투={notes.tone or '?'})")
         if notes.terms:
             log("    용어: " + "、".join(notes.terms))
         for a, b in notes.errors:
@@ -171,6 +208,27 @@ class Translator:
         for a, b in notes.rejected:
             log(f"    (버림: 소리가 다름) {a} → {b}")
         return notes
+
+    def _voice(self, texts: list[str], notes: Notes) -> None:
+        """누가 말하는지: 해설자가 남 이야기를 하는지, 등장인물끼리 대화하는지.
+        (분석 질문에 함께 넣으면 인식 오류를 덜 찾게 돼서 따로 묻는다)"""
+        lines = texts[:80]
+        out = self._chat(
+            "You read Japanese video transcripts and say who is speaking.",
+            "Transcript (one subtitle per line):\n" + "\n".join(lines) + "\n\n"
+            "Answer in exactly this format:\n"
+            "VOICE: <one English sentence: who says these lines and to whom, naming the "
+            "people (a narrator explaining something to viewers, a narrator telling a story "
+            "about someone, people talking to each other, one person talking about themself...)>\n"
+            "NARRATOR: <yes if most lines are a narrator talking ABOUT other people or things, "
+            "no if most lines are people speaking for themselves>",
+            max_tokens=120)
+        for line in out.splitlines():
+            m = re.match(r"^\s*(VOICE|NARRATOR)\s*:\s*(.+)$", line, re.I)
+            if m and m.group(1).upper() == "VOICE":
+                notes.voice = m.group(2).strip()
+            elif m:
+                notes.narrator = m.group(2).strip().lower().startswith("y")
 
     def correct(self, texts: list[str], src: str, notes: Notes, log=print,
                 progress=None) -> list[str]:
@@ -379,7 +437,7 @@ class Translator:
         if terms:
             log("  용어 표기: " + ", ".join(f"{a}={b}" for a, b in terms[:12])
                 + (" …" if len(terms) > 12 else ""))
-        system = self._system(src, dst, hint, terms, notes.summary)
+        system = self._system(src, dst, hint, terms, notes.summary, notes)
         result: list[str] = [""] * len(texts)
         t0 = time.time()
         # 초안·검수가 0~95%, 남은 줄 재번역이 마지막 5% (100%는 끝났을 때만)
@@ -399,6 +457,18 @@ class Translator:
                 if progress:
                     progress(share + (span - share) * (idx[-1] + 1) / len(texts))
         # 원문 문자(가나/한자)나 원문에 없는 로마자가 남은 줄은 한 줄씩 다시 번역
+        # 다음 줄 내용을 앞줄에 당겨 써서 같은 말이 두 번 나오는 줄은 그 줄만 다시 번역
+        dup = [i for i in range(len(result) - 1) if repeats_next(result[i], result[i + 1])]
+        if dup:
+            log(f"    {dst} 겹침 확인: {len(dup)}줄")
+        for i in dup:
+            self._fix_overlap(system, texts, result, i, dst)
+        if src == "ja" and notes.narrator and dst in ("ko", "en"):
+            pov = [i for i, t in enumerate(result) if added_first_person(t, texts[i], dst)]
+            if pov:
+                log(f"    {dst} 시점 확인: {len(pov)}줄")
+            for i in pov:
+                self._fix_pov(system, texts, result, i, dst)
         redo = [i for i, t in enumerate(result) if leftover(t, texts[i], src, dst)]
         if redo:
             log(f"    {dst} 재번역: {len(redo)}줄")
@@ -437,6 +507,45 @@ class Translator:
                 if 1 <= n <= len(todo) and b and not LEFTOVER.search(b):
                     out[todo[n - 1]] = b
         return list(out.items())
+
+    def _fix_overlap(self, system, texts, result, i, dst):
+        """줄 i의 번역이 다음 줄 번역 내용까지 담고 있을 때: 다음 줄을 보여주고 줄 i만 다시."""
+        dname = LANG_NAMES.get(dst, dst)
+        ctx = [f"  {texts[k]}  →  {result[k]}" for k in range(max(0, i - 2), i)]
+        user = []
+        if ctx:
+            user += ["Previous lines (context only, do NOT output):", *ctx, ""]
+        user += [f"Translate ONLY line [1] into {dname}. The sentence continues on the next "
+                 "line, which is already translated as shown below: translate only the part "
+                 "in line [1] and do not repeat anything from the next line. "
+                 "Output exactly one line as '[1] translation', nothing else.",
+                 f"[1] {texts[i]}", "",
+                 f"Next line (already translated, do NOT output): {texts[i + 1]}  →  {result[i + 1]}"]
+        for temp in (0.0, 0.5):
+            got = _numbered(self._chat(system, "\n".join(user), max_tokens=150, temp=temp)).get(1, "")
+            if got and not repeats_next(got, result[i + 1]) and not too_long(got, texts[i]) \
+                    and not leftover(got, texts[i], "ja", dst):
+                result[i] = got
+                return
+
+    def _fix_pov(self, system, texts, result, i, dst):
+        """해설 영상인데 원문에 없는 '저/제'가 생긴 줄: 문맥을 주고 시점만 바로잡아 다시 번역."""
+        dname = LANG_NAMES.get(dst, dst)
+        ctx = [f"  {texts[k]}  →  {result[k]}" for k in range(max(0, i - 3), i)]
+        user = []
+        if ctx:
+            user += ["Previous lines (context only, do NOT output):", *ctx, ""]
+        user += [f"Line [1] was translated as: {result[i]}",
+                 "The source line has no first-person word (私, 僕...), but the translation "
+                 "uses I/my (저, 제, 나, 내). The narrator is talking about someone else. "
+                 f"Translate ONLY line [1] into {dname} again with the correct subject "
+                 "(the person being described, by name, or no subject). If the line really is a "
+                 "character speaking about themself, keep the first person. "
+                 "Output exactly one line as '[1] translation', nothing else.",
+                 f"[1] {texts[i]}"]
+        got = _numbered(self._chat(system, "\n".join(user), max_tokens=150)).get(1, "")
+        if got and not too_long(got, texts[i]) and not leftover(got, texts[i], "ja", dst):
+            result[i] = got
 
     def _fix_leftover(self, system, texts, result, i, dst):
         """원문 문자가 남은 줄: 초안을 보여주면 그대로 베끼므로, 원문만 주고 새로 번역.
@@ -530,11 +639,17 @@ class Translator:
                 result[i] = new
 
     @staticmethod
-    def _system(src: str, dst: str, hint: str | None, glossary, summary: str = "") -> str:
+    def _system(src: str, dst: str, hint: str | None, glossary, summary: str = "",
+                notes: Notes | None = None) -> str:
+        notes = notes or Notes()
         s = [f"You are a professional subtitle translator from {LANG_NAMES.get(src, src)} "
              f"to {LANG_NAMES.get(dst, dst)}.",
              STYLE.get(dst, ""),
              f"What this video is about: {summary}" if summary else "",
+             f"Who is speaking: {notes.voice}" if notes.voice else "",
+             PERSPECTIVE.get(dst, "") if src == "ja" else "",
+             NARRATOR_RULE.get(dst, "") if src == "ja" and notes.narrator else "",
+             TONE_RULE.get((dst, notes.tone), ""),
              "Lines are speech-recognition output and may split a sentence across lines or "
              "contain recognition errors; use the context to infer the intended meaning. "
              "When a sentence continues across lines, translate so each line covers only its "
@@ -676,6 +791,39 @@ def katakana_names(texts: list[str], min_count: int = 2, limit: int = 20) -> lis
     from collections import Counter
     cnt = Counter(w.strip("・ー") for t in texts for w in _KATA_WORD.findall(t))
     return [w for w, c in cnt.most_common() if c >= min_count and len(w) >= 2][:limit]
+
+
+_JA_POLITE_END = re.compile(r"(です|ます|ました|ません|ましょう|でしょう|でした|ください|ませんか)(か|ね|よ)?[？?！!。、…]*$")
+_JA_PLAIN_END = re.compile(r"(だ|だよ|だね|だった|じゃない|じゃん|る|た|ない|なかった|よ|ね|かな|なの|んだ|ろう)[？?！!。、…]*$")
+
+
+def ja_tone(texts: list[str]) -> str:
+    """문장 끝 말투를 세어 polite / casual / mixed. 명사로 끝나는 줄(〜に感動)은 세지 않는다."""
+    pol = sum(1 for t in texts if _JA_POLITE_END.search(t.strip()))
+    pl = sum(1 for t in texts if not _JA_POLITE_END.search(t.strip()) and _JA_PLAIN_END.search(t.strip()))
+    if pol >= 3 and pol >= 2 * pl:
+        return "polite"
+    if pl >= 3 and pl >= 2 * pol:
+        return "casual"
+    return "mixed"
+
+
+def added_first_person(text: str, source: str, dst: str) -> bool:
+    """원문에 1인칭이 없는데 번역에 '저/제/나/내'(또는 I/my)가 들어갔는지."""
+    if JA_FIRST_PERSON.search(source):
+        return False
+    if dst == "ko":
+        return bool(KO_FIRST_PERSON.search(text))
+    return bool(re.search(r"\b(I|I'm|I've|my|me|we|our)\b", text))
+
+
+def repeats_next(text: str, nxt: str) -> bool:
+    """줄의 번역이 다음 줄 번역의 대부분을 이미 담고 있는지 (옆 줄 내용을 당겨 쓴 것)."""
+    a, b = text.replace(" ", ""), nxt.replace(" ", "")
+    if len(b) < 6:
+        return False
+    blocks = SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
+    return sum(m.size for m in blocks if m.size >= 3) >= 0.6 * len(b)
 
 
 def too_long(text: str, source: str) -> bool:
