@@ -218,7 +218,6 @@ final class Viewer: ObservableObject {
             let i = want.flatMap { w in items.firstIndex(of: w) } ?? (items.isEmpty ? nil : 0)
             index = nil
             select(i)
-            if let u = urls.first { NSDocumentController.shared.noteNewRecentDocumentURL(u) }
         }
     }
 
@@ -589,6 +588,8 @@ struct ContentView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         installKeyMonitor()
+        // 본 폴더/파일 경로를 '최근 사용 항목'에 남기지 않음 (예전 버전이 남긴 기록도 지움)
+        NSDocumentController.shared.clearRecentDocuments(nil)
     }
 
     /// Dock 아이콘에 끌어다 놓기 / "다음으로 열기"
