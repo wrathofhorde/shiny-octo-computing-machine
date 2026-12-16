@@ -177,7 +177,8 @@ ASR_TEMPS = tuple(float(x) for x in os.environ.get("JSUB_ASR_TEMPS", "0,0.4,0.8"
 ASR_CACHE_GB = float(os.environ.get("JSUB_ASR_CACHE_GB", "1"))
 
 
-def transcribe(audio, model: Path, lang: str, prompt: str | None, verbose: bool) -> dict:
+def transcribe(audio, model: Path, lang: str, prompt: str | None, verbose: bool,
+               temps: tuple[float, ...] | None = None) -> dict:
     import types
 
     import mlx.core as mx
@@ -201,12 +202,12 @@ def transcribe(audio, model: Path, lang: str, prompt: str | None, verbose: bool)
             return orig(**kw)
         tm.DecodingOptions = options
     try:
-        return _transcribe(mlx_whisper, audio, model, lang, prompt, verbose)
+        return _transcribe(mlx_whisper, audio, model, lang, prompt, verbose, temps or ASR_TEMPS)
     finally:
         mx.clear_cache()
 
 
-def _transcribe(mlx_whisper, audio, model, lang, prompt, verbose) -> dict:
+def _transcribe(mlx_whisper, audio, model, lang, prompt, verbose, temps) -> dict:
     return mlx_whisper.transcribe(
         audio,
         path_or_hf_repo=str(model),
@@ -214,7 +215,7 @@ def _transcribe(mlx_whisper, audio, model, lang, prompt, verbose) -> dict:
         task="transcribe",
         word_timestamps=True,
         condition_on_previous_text=False,     # 반복 루프 헛자막 억제
-        temperature=ASR_TEMPS,
+        temperature=temps,
         hallucination_silence_threshold=2.0,  # 긴 무음 구간의 헛자막 억제
         no_speech_threshold=0.6,
         initial_prompt=prompt,
@@ -256,10 +257,13 @@ def prompt_leak(text: str, lang: str, prompt: str | None) -> bool:
 
 
 def collect_words(result: dict, lang: str, prompt: str | None = None,
-                  offset: float = 0.0) -> list[Word]:
+                  offset: float = 0.0, min_logprob: float | None = None) -> list[Word]:
+    """min_logprob: 이보다 신뢰도가 낮은 구간은 버림 (빈 구간 채우기: 말이 아닌 소리의 헛자막)."""
     words: list[Word] = []
     for seg in result.get("segments", []):
         if prompt_leak(seg.get("text", ""), lang, prompt):
+            continue
+        if min_logprob is not None and seg.get("avg_logprob", 0) < min_logprob:
             continue
         # 무음 확률이 높고 신뢰도가 낮은 구간은 버림
         if seg.get("no_speech_prob", 0) > 0.6 and seg.get("avg_logprob", 0) < -1.0:
@@ -820,7 +824,10 @@ def rescan_regions(cues: list[Cue], targets: list[tuple[str, list[str]]],
     return [(a, b) for a, b in merged]
 
 
-GAP_MIN_SPEECH = 1.0   # 자막이 없는데 말소리가 이만큼(초) 넘게 있으면 다시 인식
+GAP_MIN_SPEECH = 2.0   # 자막이 없는데 말소리가 이만큼(초) 넘게 있으면 다시 인식
+# 빈 구간에서 새로 받아 적은 말의 최소 신뢰도. 말이 아닌 소리(신음·웃음·효과음)를 억지로 받아 적은
+# 헛자막(笑, あなたが…)은 대개 -0.85 아래, 음악에 묻혔던 진짜 대사는 -0.5 안팎
+GAP_MIN_LOGPROB = -0.8
 GAP_NO_VAD = 12.0      # 말소리 구간을 모를 때(화자 구분 모델 없음): 이보다 긴 빈 구간을 다시 인식
 
 
@@ -862,12 +869,12 @@ def fill_gaps(audio, model: Path, args, words: list[Word],
     if not regions:
         return words
     t1 = time.time()
-    # 말소리 부분만 잘라 주면 구두점 힌트를 줘도 대개 받아 적음 → 먼저 힌트를 넣고(、。로 자막이
-    # 자연스럽게 나뉨), 그래도 빈 곳만 힌트 없이
-    new = rescan(audio, model, args, words, regions, args.prompt)
-    left = speech_gaps(new, speech, dur)
-    if left:
-        new = rescan(audio, model, args, new, left, None, style=False)
+    # 구두점 힌트 없이, 재시도 없이(온도 0 한 번) 받아 적고 신뢰도가 낮은 것은 버린다.
+    # 말이 아닌 목소리가 많은 영상은 이런 구간이 수백 개인데, 구간마다 힌트 넣고 한 번·빼고 한 번을
+    # 재시도까지 하면 구간당 12초가 걸려 2시간 영상의 인식 시간이 30분~1시간 늘었고, 받아 적은 것도
+    # 거의 헛자막이었다.
+    new = rescan(audio, model, args, words, regions, args.prompt, style=False,
+                 temps=(0.0,), min_logprob=GAP_MIN_LOGPROB)
     added = len(new) - len(words)
     span = sum(b - a for a, b in regions)
     print(f"  빈 구간 재인식: {len(regions)}구간 {span:.0f}초 → 단어 {added:+d} ({time.time() - t1:.1f}초)")
@@ -875,7 +882,8 @@ def fill_gaps(audio, model: Path, args, words: list[Word],
 
 
 def rescan(audio, model: Path, args, words: list[Word], regions: list[tuple[float, float]],
-           prompt: str | None, style: bool = True) -> list[Word]:
+           prompt: str | None, style: bool = True, temps: tuple[float, ...] | None = None,
+           min_logprob: float | None = None) -> list[Word]:
     """골라낸 구간만 힌트를 넣어 다시 인식하고, 그 구간의 단어를 바꿔 끼운다.
     style=False면 구두점 예문 힌트도 넣지 않음 (빈 구간 채우기)."""
     global ASR_SPAN
@@ -888,10 +896,10 @@ def rescan(audio, model: Path, args, words: list[Word], regions: list[tuple[floa
         for a, b in regions:
             ASR_SPAN = (done / total, (done + b - a) / total)
             clip = audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)]
-            res = transcribe(clip, model, args.lang, wp, args.verbose)
+            res = transcribe(clip, model, args.lang, wp, args.verbose, temps)
             # 잘린 가장자리 단어를 피해, 여유의 안쪽 부분만 바꿔 끼운다
             lo, hi = a + RESCAN_PAD / 2, b - RESCAN_PAD / 2
-            new = [w for w in collect_words(res, args.lang, wp, offset=a)
+            new = [w for w in collect_words(res, args.lang, wp, offset=a, min_logprob=min_logprob)
                    if lo <= (w.start + w.end) / 2 < hi]
             old = [w for w in out if lo <= (w.start + w.end) / 2 < hi]
             if new or not old:  # 다시 인식했는데 비어 버리면 (힌트 탓에 구간을 건너뜀) 원래 단어 유지
