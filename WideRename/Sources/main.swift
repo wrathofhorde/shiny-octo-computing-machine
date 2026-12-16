@@ -1,4 +1,4 @@
-// Wide Rename — 사진/영상 파일 이름을 촬영 시각(YYYYMMDD_HHMMSSnn)으로 일괄 변경
+// Wide Rename — 사진/영상 파일 이름을 촬영 시각(YYYYMMDD_HHMMSS_nn)으로 일괄 변경
 import SwiftUI
 import AppKit
 import ImageIO
@@ -272,7 +272,7 @@ final class Store {
 
     /// 새 이름 계산.
     /// - 같은 폴더·같은 이름(확장자 제외)인 파일은 한 묶음 (Live Photo HEIC+MOV, RAW+JPG) → 같은 새 이름
-    /// - 초 뒤에 2자리 순번: 같은 초에 하나뿐이면 00, 여럿이면(연사) 찍힌 순서(밀리초 → 이름)대로 01, 02 …
+    /// - 초 뒤에 2자리 순번: 같은 초에 하나뿐이면 _00, 여럿이면(연사) 찍힌 순서(밀리초 → 이름)대로 _01, _02 …
     func recompute() {
         guard loadingCount == 0 else { return }
         struct Unit { var members: [Int]; var cap: Capture; var dir: URL; var currentStem: String; var stem = "" }
@@ -314,7 +314,7 @@ final class Store {
         let byDir = Dictionary(grouping: units.indices, by: { units[$0].dir })
         for (dir, uidx) in byDir {
             var taken = staying[dir] ?? []
-            // YYYYMMDD_HHMMSSnn — 같은 초에 하나뿐이면 00, 여럿이면 찍힌 순서대로 01, 02, 03 …
+            // YYYYMMDD_HHMMSS_nn — 같은 초에 하나뿐이면 _00, 여럿이면 찍힌 순서대로 _01, _02, _03 …
             let perSecond = Dictionary(grouping: uidx, by: { units[$0].cap.stamp })
             for (stamp, group) in perSecond {
                 let sorted = group.sorted { a, b in
@@ -323,9 +323,9 @@ final class Store {
                 }
                 var n = sorted.count > 1 ? 1 : 0
                 for u in sorted {
-                    var stem = stamp + String(format: "%02d", n)
+                    var stem = stamp + String(format: "_%02d", n)
                     // 목록에 없는 파일이 이미 그 이름을 쓰고 있으면 다음 번호로
-                    while taken.contains(stem.lowercased()) { n += 1; stem = stamp + String(format: "%02d", n) }
+                    while taken.contains(stem.lowercased()) { n += 1; stem = stamp + String(format: "_%02d", n) }
                     taken.insert(stem.lowercased())
                     units[u].stem = stem
                     n += 1
@@ -468,7 +468,7 @@ struct ContentView: View {
         VStack(spacing: 12) {
             Image(systemName: "photo.on.rectangle.angled").font(.system(size: 54)).foregroundStyle(.secondary)
             Text("사진·영상 파일이나 폴더를 여기에 끌어다 놓으세요").font(.title3)
-            Text("촬영 시각(EXIF·영상 메타데이터)을 읽어 YYYYMMDD_HHMMSS + 순번 2자리(겹치지 않으면 00) 이름을 만들어요")
+            Text("촬영 시각(EXIF·영상 메타데이터)을 읽어 YYYYMMDD_HHMMSS_순번 2자리(겹치지 않으면 _00) 이름을 만들어요")
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
