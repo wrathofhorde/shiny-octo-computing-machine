@@ -2,21 +2,23 @@
 <html lang="ko">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>경복궁 근정전 (웹 시험판)</title>
+<title>경복궁 (웹 시험판)</title>
 <style>
   html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif}
   #panel{position:fixed;left:16px;bottom:16px;max-width:min(440px,calc(100% - 64px));padding:14px 16px;border-radius:10px;background:rgba(20,18,16,.78);color:#f3efe6;line-height:1.55;font-size:14px}
   h1{margin:0 0 6px;font-size:18px}
   p{margin:0 0 10px}
-  button{font:inherit;margin-right:6px;padding:4px 12px;border:1px solid #a89b80;border-radius:6px;background:transparent;color:inherit;cursor:pointer}
+  button,select{font:inherit;margin-right:6px;padding:4px 12px;border:1px solid #a89b80;border-radius:6px;background:transparent;color:inherit;cursor:pointer}
+  option{color:#000}
   #note{margin:10px 0 0;font-size:12px;opacity:.7}
+  [hidden]{display:none}
 </style>
 <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","three/addons/":"./vendor/three/addons/"}}</script>
 <div id="panel">
-  <h1 id="title">근정전</h1>
+  <h1 id="title">경복궁</h1>
   <p id="text">불러오는 중…</p>
-  <button id="play">설명 듣기</button><button id="lang">English</button>
-  <p id="note">드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동<br>색은 원본을 흉내 낸 임시 색입니다. 음성은 AI 합성 음성입니다.</p>
+  <select id="place" aria-label="장소" disabled></select><button id="play" hidden>설명 듣기</button><button id="lang">English</button>
+  <p id="note">드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동<br>색은 원본을 흉내 낸 임시 색입니다. 음성은 AI 합성 음성입니다.<br>지도 자료 © OpenStreetMap contributors</p>
 </div>
 <script type="module">
 import * as THREE from 'three'
@@ -26,60 +28,77 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 const renderer = new THREE.WebGLRenderer({ antialias: true })
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
 renderer.shadowMap.enabled = true
+renderer.shadowMap.autoUpdate = false   // redrawn only when the view moves to another area
 renderer.toneMapping = THREE.ACESFilmicToneMapping
 document.body.append(renderer.domElement)
 
 const scene = new THREE.Scene()
 scene.background = new THREE.Color(0xb9d3ea)
-const camera = new THREE.PerspectiveCamera(45, 1, 0.5, 600)
-camera.position.set(-70, 22, 34)
+scene.fog = new THREE.Fog(0xb9d3ea, 1200, 14000)
+const camera = new THREE.PerspectiveCamera(45, 1, 2, 30000)
 const controls = new OrbitControls(camera, renderer.domElement)
-controls.target.set(-6, 9, 0)
 controls.enableDamping = true
+controls.screenSpacePanning = false
 controls.maxPolarAngle = Math.PI * 0.49
+controls.minDistance = 10
+controls.maxDistance = 3000
 
 scene.add(new THREE.HemisphereLight(0xdfeeff, 0x8a7a66, 1.9))
 const sun = new THREE.DirectionalLight(0xfff1dc, 2.6)
-sun.position.set(-50, 60, 35)
 sun.castShadow = true
 sun.shadow.mapSize.set(4096, 4096)
-Object.assign(sun.shadow.camera, { left: -50, right: 50, top: 50, bottom: -50, far: 200 })
 sun.shadow.bias = -0.0005
-sun.shadow.normalBias = 0.05
-scene.add(sun)
+sun.shadow.normalBias = 0.3
+scene.add(sun, sun.target)
 
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: 0x9c907c, roughness: 1 }))
-ground.rotation.x = -Math.PI / 2
-ground.position.y = -0.05
-ground.receiveShadow = true
-scene.add(ground)
-
-new GLTFLoader().load('public/geunjeongjeon.glb', ({ scene: model }) => {
-  model.traverse(o => {
-    if (!o.isMesh) return
-    o.castShadow = o.receiveShadow = true
-    if (o.material.map) o.material.map.anisotropy = renderer.capabilities.getMaxAnisotropy()
-  })
-  scene.add(model)
-  window.loaded = true
-  show()
-}, undefined, error => { text.textContent = '모델을 불러오지 못했습니다: ' + error.message })
+let dirty = true, shadowAt = null
+function updateShadow() {
+  const extent = THREE.MathUtils.clamp(controls.getDistance(), 80, 500)
+  if (shadowAt && shadowAt.target.distanceTo(controls.target) < extent / 4 && Math.abs(extent / shadowAt.extent - 1) < 0.3) return
+  shadowAt = { target: controls.target.clone(), extent }
+  sun.target.position.copy(controls.target)
+  sun.position.copy(controls.target).add(new THREE.Vector3(-500, 600, 350))
+  Object.assign(sun.shadow.camera, { left: -extent, right: extent, top: extent, bottom: -extent, near: 1, far: 2000 })
+  sun.shadow.camera.updateProjectionMatrix()
+  renderer.shadowMap.needsUpdate = true
+}
 
 const $ = id => document.getElementById(id)
-const text = $('text'), play = $('play')
-const texts = await (await fetch('public/geunjeongjeon.json')).json()
+const text = $('text'), play = $('play'), select = $('place')
 const audio = new Audio()
-let lang = 'ko'
+let places = [], lang = 'ko'
+
 function show() {
-  const ko = lang === 'ko'
-  $('title').textContent = ko ? '근정전' : 'Geunjeongjeon Hall'
-  text.textContent = texts[lang]
+  const ko = lang === 'ko', place = places[select.value]
+  $('title').textContent = place ? place[lang === 'ko' ? 'ko' : 'en'] : (ko ? '경복궁' : 'Gyeongbokgung Palace')
+  text.textContent = place ? place.text[lang] : (ko ? '장소를 고르면 그곳으로 이동합니다.' : 'Pick a place to go there.')
+  play.hidden = !place
   play.textContent = audio.paused ? (ko ? '설명 듣기' : 'Listen') : (ko ? '멈춤' : 'Stop')
   $('lang').textContent = ko ? 'English' : '한국어'
+  select.replaceChildren(new Option(ko ? '궁 전체' : 'Whole palace', ''), ...places.map((p, i) => new Option(p[lang], i)))
+  select.value = place ? places.indexOf(place) : ''
 }
+
+function go() {
+  const place = places[select.value]
+  if (!place) {
+    controls.target.set(0, 0, 0)
+    camera.position.set(-520, 330, 330)
+  } else {
+    const [x, z] = place.target, [fx, fz] = place.from
+    const away = new THREE.Vector3(fx - x, 0, fz - z)
+    const distance = THREE.MathUtils.clamp(away.length(), 55, 110)
+    controls.target.set(x, 5, z)
+    camera.position.copy(controls.target).add(away.normalize().multiplyScalar(distance)).setY(5 + distance * 0.45)
+  }
+  controls.update()
+  dirty = true
+}
+
+select.onchange = () => { audio.pause(); show(); go() }
 play.onclick = () => {
   if (!audio.paused) { audio.pause(); return }
-  audio.src = `public/geunjeongjeon-${lang}.mp3`
+  audio.src = `public/voice-${String(select.value).padStart(2, '0')}-${lang}.mp3`
   audio.play()
 }
 audio.onplay = audio.onpause = show
@@ -89,9 +108,37 @@ function resize() {
   camera.aspect = innerWidth / innerHeight
   camera.updateProjectionMatrix()
   renderer.setSize(innerWidth, innerHeight)
+  dirty = true
 }
 addEventListener('resize', resize)
 resize()
-renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera) })
+go()
+renderer.setAnimationLoop(() => {
+  if (!controls.update() && !dirty) return
+  dirty = false
+  updateShadow()
+  renderer.render(scene, camera)
+})
+
+try {
+  places = await (await fetch('public/places.json')).json()
+  const response = await fetch('public/palace.glb.gz')
+  if (!response.ok) throw new Error(`${response.status} ${response.url}`)
+  const data = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+  const { scene: model } = await new GLTFLoader().parseAsync(data, '')
+  model.traverse(o => {
+    if (!o.isMesh) return
+    o.castShadow = o.receiveShadow = true
+    if (o.material.map) o.material.map.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  })
+  scene.add(model)
+  select.disabled = false
+  show()
+  shadowAt = null
+  dirty = true
+  window.palace = { renderer, camera, controls, scene }   // for checking from the console
+} catch (error) {
+  text.textContent = '불러오지 못했습니다: ' + error.message
+}
 </script>
 </html>

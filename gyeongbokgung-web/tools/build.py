@@ -1,104 +1,228 @@
 #!/usr/bin/env python3
-"""Extracts one building (Geunjeongjeon) and its guide voice from the Windows build into ../public.
+"""Converts the whole palace in the Windows build, and its guide voices, into ../public.
 
 usage: python3 tools/build.py <Gyeongbokgung program folder>
 needs: numpy, ffmpeg, node with ooz-wasm (npm install in tools/, or OOZ_WASM=/path/to/ooz-wasm/index.js)
 """
-import json,struct,subprocess,sys,tempfile
+import gzip,json,struct,subprocess,sys,tempfile
 from pathlib import Path
 import numpy as np
 sys.path.insert(0,str(Path(__file__).parent))
-import toc,mesh,binka
+import toc,mesh,level,binka
 
 game=Path(sys.argv[1])/'Gyeongbokgung/Content'
 out=Path(__file__).resolve().parent.parent/'public'; out.mkdir(exist_ok=True)
 tmp=Path(tempfile.mkdtemp())
 
 # Base colours are compiled into shaders in the cooked build, so these are hand-picked approximations.
-COLOR={'M_Granite':'b9b3a6','M_Stone':'a8a296','M_Pavers':'9d968a','M_Bronze':'5e4b32','M_Phoenix':'aaa294',
- 'M_Statue':'a39d90','M_Lacquer':'7a2a1c','M_Pillar':'8a3221','M_DCBeam':'3f7d68','M_DCHead':'3f7d68',
- 'M_DCEdge':'d8d3bf','M_DCArm':'3c7a5e','M_DCGreen':'4f8f72','M_DCSoro':'2f6a78','M_DCPanel':'c98a5a',
- 'M_DCRafterEnd':'d9b25a','M_DCBuyeon':'4a8a6a','M_Tile':'3a3d40','M_TileEnd':'55585a','M_RidgeWhite':'d9d5cb',
- 'M_RidgeDark':'34373a','M_GableBrick':'8d6a52','M_Wood':'6e4a2f','M_Gold':'c9a13b','M_Cushion':'8c2430',
- 'M_FloorBrick':'6f6a62','M_Door':'7a3424','M_Transom':'7a3424'}
+COLOR={'M_Granite':'b9b3a6','M_Stone':'a8a296','M_Pavers':'9d968a','M_Bronze':'5e4b32','M_Statue':'a39d90',
+ 'M_Lacquer':'7a2a1c','M_Pillar':'8a3221','M_DCEdge':'d8d3bf','M_DCArm':'3c7a5e','M_DCGreen':'4f8f72',
+ 'M_DCSoro':'2f6a78','M_DCRafterEnd':'d9b25a','M_DCBuyeon':'4a8a6a','M_Dancheong':'4f8f72','M_Tile':'3a3d40',
+ 'M_TileEnd':'55585a','M_Roof':'404347','M_RidgeWhite':'d9d5cb','M_RidgeDark':'34373a','M_GableBrick':'8d6a52',
+ 'M_WallBrick':'9a7b66','M_AmiBrick':'9c5f45','M_FloorBrick':'6f6a62','M_Wood':'6e4a2f','M_Maru':'80582f',
+ 'M_PineWood':'9a7045','M_Lattice':'7d5a3a','M_Paper':'e6dfca','M_Jangpan':'c9a466','M_Plaster':'ddd8ca',
+ 'M_Clay':'b08a66','M_Gold':'c9a13b','M_Cushion':'8c2430','M_Dragon':'b89540','M_City':'8f9499',
+ 'M_Modern':'7d8085','M_Moss':'5d6b3a','M_Water':'3f6470','M_Hedge':'46602f','M_Foliage':'55713a',
+ 'M_LeafBroad':'55712f','M_LeafPine':'2f4a2e','M_Pine':'2f4a2e','M_BarkGray':'6b5f52','M_BarkPine':'5a3f30',
+ 'M_BarkRed':'8a4f36','M_Trunk':'5f4a38','M_Persimmon':'e07a1f','M_Petal':'e8a0b4','M_PetalW':'f2efe8',
+ 'M_LampStone':'a8a296','M_LampWood':'6e4a2f','M_LampPaper':'f0e2b8'}
+METAL={'M_Gold','M_Bronze','M_Dragon'}
+CELL=20000          # cm; buildings are merged per cell and material so the browser can cull them
+TREE_KEEP=8         # keep every 8th leaf card of a near tree, enlarged to cover the same area
+FOREST_KEEP=4       # keep every 4th mountain tree, enlarged
 
 t=toc.load(str(game/'Paks/Gyeongbokgung-Windows.utoc'))
 files={p.split('Content/')[-1]:i for p,i in t['files'].items()}
-def extract(names):
+def extract(wanted):
     jobs=[]
-    for n in names:
+    for n in wanted:
         off,ln=t['ol'][files[n]]; bs=t['bsize']
-        jobs.append({'out':str(tmp/n),'skip':off%bs,'len':ln,
-                     'blocks':t['blocks'][off//bs:(off+ln-1)//bs+1]})
+        jobs.append({'out':str(tmp/n),'skip':off%bs,'len':ln,'blocks':t['blocks'][off//bs:(off+ln-1)//bs+1]})
     (tmp/'jobs.json').write_text(json.dumps({'ucas':str(game/'Paks/Gyeongbokgung-Windows.ucas'),'jobs':jobs}))
     subprocess.run(['node',str(Path(__file__).with_name('ex.mjs')),str(tmp/'jobs.json')],check=True)
 
-meshes=sorted(n for n in files if n.startswith('Palace/Meshes/SM_GJJ_') and n.endswith('.uasset'))
-extract(meshes)
-parts={}
-for n in meshes:
-    d=(tmp/n).read_bytes()
-    pos,nrm,uv,_,idx,secs=mesh.lod(d); slots=mesh.materials(d)
-    # UE: cm, left handed, Z up -> glTF: m, right handed, Y up
-    pos=pos[:,[0,2,1]]*0.01; nrm=nrm[:,[0,2,1]]
-    for slot,first,count in secs:
-        tri=idx[first:first+count].reshape(-1,3)
-        a,b,c=(pos[tri[:,k]] for k in range(3))
-        if (np.cross(b-a,c-a)*nrm[tri[:,0]]).sum()<0: tri=tri[:,[0,2,1]]
-        used,local=np.unique(tri,return_inverse=True)
-        # textures come out upside down with the stored V, so flip it
-        parts.setdefault(slots[slot],[]).append((pos[used],nrm[used],uv[used]*[1,-1]+[0,1],local.reshape(-1).astype('<u4')))
+print('extracting',flush=True)
+extract([n for n in files if n.startswith(('Palace/','Maps/Gyeongbokgung'))])
+buildings,instances=level.read(tmp/'Maps/Gyeongbokgung.umap')
+
+cache={}
+def load(name):
+    """Sections of a mesh in UE units as (material, positions, uv, triangles), wound to face outwards."""
+    if name not in cache:
+        d=(tmp/f'Palace/Meshes/{name}.uasset').read_bytes()
+        pos,nrm,uv,_,idx,secs=mesh.lod(d); slots=mesh.materials(d); parts=[]
+        uv=uv*[1,-1]+[0,1]   # textures come out upside down with the stored V, so flip it
+        for slot,first,count in secs:
+            tri=idx[first:first+count].reshape(-1,3)
+            a,b,c=(pos[tri[:,k]].astype('f8') for k in range(3))
+            # swapping Y and Z for glTF mirrors the mesh, so faces must wind against their UE normal
+            if (np.cross(b-a,c-a)*nrm[tri[:,0]]).sum()>0: tri=tri[:,[0,2,1]]
+            used,local=np.unique(tri,return_inverse=True)
+            parts.append((slots[slot],pos[used].astype('f8'),uv[used],local.reshape(-1,3)))
+        cache[name]=parts
+    return cache[name]
 
 def texture(material):
-    """Returns PNG bytes for the material's T_ texture, or None."""
-    name='Palace/Materials/T_'+material[2:]+'.uasset'
-    if name not in files: return None
-    extract([name]); d=(tmp/name).read_bytes(); o=d.find(b'PF_DXT1\0')
-    w,h=struct.unpack_from('<2I',d,o-16); size=(w+3)//4*((h+3)//4)*8
-    data=d[o+20:o+20+size]; assert len(data)==size
-    dds=b'DDS '+struct.pack('<7I44x2I4s5I5I',124,0x81007,h,w,size,0,0,32,4,b'DXT1',0,0,0,0,0,0x1000,0,0,0,0)
-    (tmp/'t.dds').write_bytes(dds+data)
-    subprocess.run(['ffmpeg','-v','error','-y','-i',str(tmp/'t.dds'),str(tmp/'t.png')],check=True)
-    return (tmp/'t.png').read_bytes()
+    """JPEG bytes of the material's texture (at most 1024 px wide or high), or None."""
+    d=(tmp/f'Palace/Materials/{material}.uasset').read_bytes()
+    refs=[x.split('/')[-1] for x in mesh.names(d,struct.unpack_from('<IIIIIIiiiiiii',d,0)[12]) if '/T_' in x]
+    if not refs: return None
+    d=(tmp/f'Palace/Materials/{refs[0]}.uasset').read_bytes()
+    for tag,fourcc,block in ((b'PF_DXT1\0',b'DXT1',8),(b'PF_DXT5\0',b'DXT5',16),(b'PF_B8G8R8A8\0',None,0)):
+        p=d.find(tag)
+        if p>=0: break
+    else: raise ValueError(refs[0]+': unknown pixel format')
+    w,h=struct.unpack_from('<2I',d,p-16)
+    size=(w+3)//4*((h+3)//4)*block if fourcc else w*h*4
+    bulk=tmp/f'Palace/Materials/{refs[0]}.ubulk'
+    data=(bulk.read_bytes() if bulk.exists() else d[p+len(tag)+12:])[:size]
+    assert len(data)==size,refs[0]
+    if fourcc:
+        (tmp/'t.dds').write_bytes(b'DDS '+struct.pack('<7I44x2I4s5I5I',124,0x81007,h,w,size,0,0,32,4,fourcc,0,0,0,0,0,0x1000,0,0,0,0)+data)
+        source=['-i',str(tmp/'t.dds')]
+    else:
+        (tmp/'t.raw').write_bytes(data)
+        source=['-f','rawvideo','-pixel_format','bgra','-video_size',f'{w}x{h}','-i',str(tmp/'t.raw')]
+    subprocess.run(['ffmpeg','-v','error','-y',*source,'-vf',"scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease",
+                    '-q:v','3',str(tmp/'t.jpg')],check=True)
+    return (tmp/'t.jpg').read_bytes()
 
-def linear(hexcolor): return [(int(hexcolor[i:i+2],16)/255)**2.2 for i in (0,2,4)]+[1]
-g={'asset':{'version':'2.0'},'scene':0,'scenes':[{'nodes':[]}],'nodes':[],'meshes':[],'materials':[],
-   'accessors':[],'bufferViews':[],'buffers':[{}],'textures':[],'images':[],'samplers':[{}]}
+g={'asset':{'version':'2.0'},'extensionsUsed':['KHR_mesh_quantization','EXT_mesh_gpu_instancing'],
+   'extensionsRequired':['KHR_mesh_quantization','EXT_mesh_gpu_instancing'],'scene':0,'scenes':[{'nodes':[]}],
+   'nodes':[],'meshes':[],'materials':[],'accessors':[],'bufferViews':[],'buffers':[{}],'textures':[],'images':[],'samplers':[{}]}
 buf=bytearray()
-def view(raw):
-    buf.extend(b'\0'*(-len(buf)%4)); g['bufferViews'].append({'buffer':0,'byteOffset':len(buf),'byteLength':len(raw)})
+def view(raw,stride=None):
+    buf.extend(b'\0'*(-len(buf)%4))
+    g['bufferViews'].append({'buffer':0,'byteOffset':len(buf),'byteLength':len(raw),**({'byteStride':stride} if stride else {})})
     buf.extend(raw); return len(g['bufferViews'])-1
-def accessor(a,kind,ctype,bounds=False):
-    x={'bufferView':view(a.tobytes()),'componentType':ctype,'count':len(a),'type':kind}
-    if bounds: x.update(min=a.min(0).tolist(),max=a.max(0).tolist())
+def accessor(a,kind,ctype,bounds=False,stride=None):
+    x={'bufferView':view(a.tobytes(),stride),'componentType':ctype,'count':len(a),'type':kind}
+    if bounds: x.update(min=a.min(0)[:3].tolist(),max=a.max(0)[:3].tolist())
     g['accessors'].append(x); return len(g['accessors'])-1
-for material,chunks in parts.items():
-    base=0; idx=[]
-    for p,_,_,i in chunks: idx.append(i+base); base+=len(p)
-    pos,nrm,uv=(np.concatenate([c[k] for c in chunks]).astype('<f4') for k in range(3))
-    nrm/=np.maximum(np.linalg.norm(nrm,axis=1,keepdims=True),1e-6)
-    pbr={'metallicFactor':0.7 if material in ('M_Gold','M_Bronze') else 0,'roughnessFactor':0.45 if material in ('M_Gold','M_Bronze','M_Lacquer') else 0.85}
-    png=texture(material)
-    if png:
-        g['images'].append({'bufferView':view(png),'mimeType':'image/png'})
-        g['textures'].append({'source':len(g['images'])-1,'sampler':0}); pbr['baseColorTexture']={'index':len(g['textures'])-1}
-    else: pbr['baseColorFactor']=linear(COLOR.get(material,'ff00ff'))
-    g['materials'].append({'name':material,'pbrMetallicRoughness':pbr,'doubleSided':True})
-    g['meshes'].append({'primitives':[{'attributes':{'POSITION':accessor(pos,'VEC3',5126,True),
-        'NORMAL':accessor(nrm,'VEC3',5126),'TEXCOORD_0':accessor(uv,'VEC2',5126)},
-        'indices':accessor(np.concatenate(idx),'SCALAR',5125),'material':len(g['materials'])-1}]})
-    g['nodes'].append({'mesh':len(g['meshes'])-1,'name':material}); g['scenes'][0]['nodes'].append(len(g['nodes'])-1)
-g['buffers'][0]['byteLength']=len(buf)
-j=json.dumps(g).encode(); j+=b' '*(-len(j)%4); buf.extend(b'\0'*(-len(buf)%4))
-(out/'geunjeongjeon.glb').write_bytes(struct.pack('<4sII',b'glTF',2,28+len(j)+len(buf))
-    +struct.pack('<I4s',len(j),b'JSON')+j+struct.pack('<I4s',len(buf),b'BIN\0')+buf)
+def indices(tri):
+    small=tri.max()<65535
+    return accessor(tri.reshape(-1).astype('<u2' if small else '<u4'),'SCALAR',5123 if small else 5125)
 
-voice=json.loads((game/'Data/voice.json').read_text('utf-8-sig'))['근정전']
-for lang in ('ko','en'):
-    stem='Sounds/Voice/'+voice[lang]['file']
-    extract([stem+'.uasset',stem+'.ubulk'])
-    binka.decode(str(tmp/(stem+'.ubulk')),str(tmp/(stem+'.uasset')),str(tmp/'v.wav'))
-    subprocess.run(['ffmpeg','-v','error','-y','-i',str(tmp/'v.wav'),'-b:a','64k',str(out/f'geunjeongjeon-{lang}.mp3')],check=True)
-(out/'geunjeongjeon.json').write_text(json.dumps({l:voice[l]['text'] for l in ('ko','en')},ensure_ascii=False))
-print('materials',len(g['materials']),'triangles',sum(len(c[3]) for v in parts.values() for c in v)//3,'glb MB',round((out/'geunjeongjeon.glb').stat().st_size/1e6,1),
-      'missing colours',[m for m in parts if m not in COLOR and 'baseColorTexture' not in g['materials'][list(parts).index(m)]['pbrMetallicRoughness']])
+material_ids={}; textured=set()
+def material(name):
+    if name not in material_ids:
+        pbr={'metallicFactor':0.7 if name in METAL else 0,'roughnessFactor':0.45 if name in METAL else 0.9}
+        jpg=texture(name)
+        if jpg:
+            g['images'].append({'bufferView':view(jpg),'mimeType':'image/jpeg'})
+            g['textures'].append({'source':len(g['images'])-1,'sampler':0}); pbr['baseColorTexture']={'index':len(g['textures'])-1}
+            textured.add(name)
+        else:
+            c=COLOR[name]   # a new material must get a colour rather than render in a default one
+            pbr['baseColorFactor']=[(int(c[i:i+2],16)/255)**2.2 for i in (0,2,4)]+[1]
+        g['materials'].append({'name':name,'pbrMetallicRoughness':pbr,'doubleSided':True})
+        material_ids[name]=len(g['materials'])-1
+    return material_ids[name]
+def node(**n):
+    g['nodes'].append(n); g['scenes'][0]['nodes'].append(len(g['nodes'])-1)
+def to_gltf(p): return p[:,[0,2,1]]*0.01     # UE: cm, left handed, Z up -> glTF: m, right handed, Y up
+
+print('placing',len(buildings),'buildings',flush=True)
+groups={}
+for name,location,yaw in buildings:
+    c,s=np.cos(np.radians(yaw)),np.sin(np.radians(yaw))
+    rotation=np.array([[c,s,0],[-s,c,0],[0,0,1]])   # row vectors
+    parts=load(name)
+    everything=np.concatenate([p for _,p,_,_ in parts])
+    centre=(everything.min(0)+everything.max(0))/2@rotation+location
+    cell=tuple((centre[:2]//CELL).astype(int))
+    for mat,pos,uv,tri in parts:
+        groups.setdefault((cell,mat),[]).append((pos@rotation+location,uv,tri))
+
+triangles=0
+for (cell,mat),chunks in sorted(groups.items()):
+    m=material(mat); base=0; tris=[]
+    for p,_,tri in chunks: tris.append(tri+base); base+=len(p)
+    pos=to_gltf(np.concatenate([c[0] for c in chunks])); tri=np.concatenate(tris)
+    # 16-bit positions relative to the group; no normals (the page shades flat), so equal corners can be welded
+    centre=(pos.min(0)+pos.max(0))/2; step=max((pos.max(0)-pos.min(0)).max()/2/32767,1e-6)
+    q=np.round((pos-centre)/step).astype('<i2')
+    key=q.astype('f8')
+    if mat in textured:
+        uv=np.concatenate([c[1] for c in chunks]).astype('<f4'); key=np.hstack([key,uv])
+    _,first,remap=np.unique(key,axis=0,return_index=True,return_inverse=True)
+    tri=remap.reshape(-1)[tri]
+    tri=tri[(tri[:,0]!=tri[:,1])&(tri[:,1]!=tri[:,2])&(tri[:,0]!=tri[:,2])]
+    if not len(tri): continue
+    q4=np.zeros((len(first),4),'<i2'); q4[:,:3]=q[first]
+    attributes={'POSITION':accessor(q4,'VEC3',5122,True,8)}
+    if mat in textured: attributes['TEXCOORD_0']=accessor(uv[first],'VEC2',5126)
+    g['meshes'].append({'primitives':[{'attributes':attributes,'indices':indices(tri),'material':m}]})
+    node(mesh=len(g['meshes'])-1,translation=centre.tolist(),scale=[step]*3)
+    triangles+=len(tri)
+
+def thin(mat,pos,uv,tri,keep):
+    """Keeps every keep-th leaf card (a pair of triangles) and scales it up about its centre."""
+    if keep==1 or not mat.startswith(('M_Leaf','M_Foliage')): return pos,uv,tri
+    cards=np.arange(len(tri)//2)[::keep]
+    corners=np.concatenate([tri[2*cards],tri[2*cards+1]],axis=1)          # cards x 6
+    p=pos[corners]; centre=p.mean(1,keepdims=True)
+    p=centre+(p-centre)*np.sqrt(keep)
+    return p.reshape(-1,3),uv[corners].reshape(-1,2),np.arange(corners.size).reshape(-1,3)
+
+def quaternions(r):
+    """Rotation matrices (n x 3 x 3, column convention) -> glTF quaternions x,y,z,w."""
+    q=np.empty((len(r),4))
+    for i,m in enumerate(r):
+        k=np.array([[m[0,0]-m[1,1]-m[2,2],0,0,0],
+                    [m[0,1]+m[1,0],m[1,1]-m[0,0]-m[2,2],0,0],
+                    [m[0,2]+m[2,0],m[1,2]+m[2,1],m[2,2]-m[0,0]-m[1,1],0],
+                    [m[2,1]-m[1,2],m[0,2]-m[2,0],m[1,0]-m[0,1],m[0,0]+m[1,1]+m[2,2]]])/3
+        q[i]=np.linalg.eigh(k)[1][:,-1]
+    return q
+
+print('placing instances',flush=True)
+for name,matrices in instances:
+    forest=name.startswith('SM_Forest')
+    if forest: matrices=matrices[::FOREST_KEEP]
+    scale=np.linalg.norm(matrices[:,:3,:3],axis=2)
+    rotation=(matrices[:,:3,:3]/scale[:,:,None]).transpose(0,2,1)
+    assert np.all(np.linalg.det(rotation)>0.99),name
+    swap=[0,2,1]
+    rotation=rotation[:,swap][:,:,swap]; scale=scale[:,swap]; translation=to_gltf(matrices[:,3,:3])
+    if forest: scale=scale*[1.6,1.25,1.6]
+    prims=[]
+    for mat,pos,uv,tri in load(name):
+        m=material(mat)
+        p,u,tr=thin(mat,pos,uv,tri,1 if forest or name=='SM_Lantern' else TREE_KEEP)
+        attributes={'POSITION':accessor(to_gltf(p).astype('<f4'),'VEC3',5126,True)}
+        if mat in textured: attributes['TEXCOORD_0']=accessor(u.astype('<f4'),'VEC2',5126)
+        prims.append({'attributes':attributes,'indices':indices(tr),'material':m})
+    cell=(translation[:,[0,2]]//(1500 if forest else 200)).astype(int)
+    for c in np.unique(cell,axis=0):
+        pick=(cell==c).all(1)
+        g['meshes'].append({'primitives':prims})
+        node(mesh=len(g['meshes'])-1,extensions={'EXT_mesh_gpu_instancing':{'attributes':{
+            'TRANSLATION':accessor(translation[pick].astype('<f4'),'VEC3',5126),
+            'ROTATION':accessor(quaternions(rotation[pick]).astype('<f4'),'VEC4',5126),
+            'SCALE':accessor(scale[pick].astype('<f4'),'VEC3',5126)}}})
+        triangles+=sum(g['accessors'][p['indices']]['count']//3 for p in prims)*int(pick.sum())
+
+g['buffers'][0]['byteLength']=len(buf)
+j=json.dumps(g,separators=(',',':')).encode(); j+=b' '*(-len(j)%4); buf.extend(b'\0'*(-len(buf)%4))
+glb=struct.pack('<4sII',b'glTF',2,28+len(j)+len(buf))+struct.pack('<I4s',len(j),b'JSON')+j+struct.pack('<I4s',len(buf),b'BIN\0')+buf
+(out/'palace.glb.gz').write_bytes(gzip.compress(glb,6,mtime=0))
+print('glb MB',round(len(glb)/1e6,1),'gzip MB',round((out/'palace.glb.gz').stat().st_size/1e6,1),
+      'drawn triangles',triangles,'meshes',len(g['meshes']),'materials',len(g['materials']))
+
+print('voices',flush=True)
+data=game/'Data'
+def read(n): return json.loads((data/n).read_text('utf-8-sig'))
+voice=read('voice.json'); english=read('english.json')['names']; stops=read('tour.json')['stops']
+places=[]
+for i,(ko,v) in enumerate(voice.items()):
+    stop=next(s for s in stops if s['ko']==ko and not s['quiet'])
+    look=stop['look']; here=stop['path'][-2:]
+    for lang in ('ko','en'):
+        stem='Sounds/Voice/'+v[lang]['file']
+        extract([stem+'.uasset',stem+'.ubulk'])
+        binka.decode(str(tmp/(stem+'.ubulk')),str(tmp/(stem+'.uasset')),str(tmp/'v.wav'))
+        subprocess.run(['ffmpeg','-v','error','-y','-i',str(tmp/'v.wav'),'-b:a','64k',str(out/f'voice-{i:02}-{lang}.mp3')],check=True)
+    places.append({'ko':ko,'en':english.get(ko,ko),'text':{l:v[l]['text'] for l in ('ko','en')},
+                   'target':[look[0]/100,look[1]/100],'from':[here[0]/100,here[1]/100]})
+(out/'places.json').write_text(json.dumps(places,ensure_ascii=False))

@@ -29,14 +29,20 @@ def materials(d):
         if not 0<=k<len(imports) or imports[k]>>62!=2: return None
         p=(imports[k]>>32)&0x3fffffff
         return pk[p] if p<len(pk) and '/Materials/' in pk[p] else None
+    # StaticMaterials: int32 count, then fixed-size entries that start with a (negative) package index.
+    # Look only where a material's index actually occurs instead of testing every byte.
     best=[]
-    for o in range(hsize,len(d)-4):
-        c=struct.unpack_from('<i',d,o)[0]
-        if not 1<=c<=24: continue
-        for s in (36,40,44):
-            if o+4+s*c>len(d): continue
-            m=[pkg(struct.unpack_from('<i',d,o+4+s*j)[0]) for j in range(c)]
-            if all(m) and len(m)>len(best): best=m
+    for neg in range(-1,-len(imports)-1,-1):
+        if pkg(neg) is None: continue
+        pat=struct.pack('<i',neg); first=d.find(pat,hsize)
+        while first>=0:
+            o=first-4; c=struct.unpack_from('<i',d,o)[0]
+            if 1<=c<=24:
+                for s in (36,40,44):
+                    if o+4+s*c>len(d): continue
+                    m=[pkg(struct.unpack_from('<i',d,o+4+s*j)[0]) for j in range(c)]
+                    if all(m) and len(m)>len(best): best=m
+            first=d.find(pat,first+1)
     return [x.split('/')[-1] for x in best]
 def lod(d):
     i,n=positions(d)[0]
