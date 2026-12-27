@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>경복궁 근정전 (웹 시험판)</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif}
+  #panel{position:fixed;left:16px;bottom:16px;max-width:min(440px,calc(100% - 64px));padding:14px 16px;border-radius:10px;background:rgba(20,18,16,.78);color:#f3efe6;line-height:1.55;font-size:14px}
+  h1{margin:0 0 6px;font-size:18px}
+  p{margin:0 0 10px}
+  button{font:inherit;margin-right:6px;padding:4px 12px;border:1px solid #a89b80;border-radius:6px;background:transparent;color:inherit;cursor:pointer}
+  #note{margin:10px 0 0;font-size:12px;opacity:.7}
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","three/addons/":"./vendor/three/addons/"}}</script>
+<div id="panel">
+  <h1 id="title">근정전</h1>
+  <p id="text">불러오는 중…</p>
+  <button id="play">설명 듣기</button><button id="lang">English</button>
+  <p id="note">드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동<br>색은 원본을 흉내 낸 임시 색입니다. 음성은 AI 합성 음성입니다.</p>
+</div>
+<script type="module">
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+
+const renderer = new THREE.WebGLRenderer({ antialias: true })
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
+renderer.shadowMap.enabled = true
+renderer.toneMapping = THREE.ACESFilmicToneMapping
+document.body.append(renderer.domElement)
+
+const scene = new THREE.Scene()
+scene.background = new THREE.Color(0xb9d3ea)
+const camera = new THREE.PerspectiveCamera(45, 1, 0.5, 600)
+camera.position.set(-70, 22, 34)
+const controls = new OrbitControls(camera, renderer.domElement)
+controls.target.set(-6, 9, 0)
+controls.enableDamping = true
+controls.maxPolarAngle = Math.PI * 0.49
+
+scene.add(new THREE.HemisphereLight(0xdfeeff, 0x8a7a66, 1.9))
+const sun = new THREE.DirectionalLight(0xfff1dc, 2.6)
+sun.position.set(-50, 60, 35)
+sun.castShadow = true
+sun.shadow.mapSize.set(4096, 4096)
+Object.assign(sun.shadow.camera, { left: -50, right: 50, top: 50, bottom: -50, far: 200 })
+sun.shadow.bias = -0.0005
+sun.shadow.normalBias = 0.05
+scene.add(sun)
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: 0x9c907c, roughness: 1 }))
+ground.rotation.x = -Math.PI / 2
+ground.position.y = -0.05
+ground.receiveShadow = true
+scene.add(ground)
+
+new GLTFLoader().load('public/geunjeongjeon.glb', ({ scene: model }) => {
+  model.traverse(o => {
+    if (!o.isMesh) return
+    o.castShadow = o.receiveShadow = true
+    if (o.material.map) o.material.map.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  })
+  scene.add(model)
+  window.loaded = true
+  show()
+}, undefined, error => { text.textContent = '모델을 불러오지 못했습니다: ' + error.message })
+
+const $ = id => document.getElementById(id)
+const text = $('text'), play = $('play')
+const texts = await (await fetch('public/geunjeongjeon.json')).json()
+const audio = new Audio()
+let lang = 'ko'
+function show() {
+  const ko = lang === 'ko'
+  $('title').textContent = ko ? '근정전' : 'Geunjeongjeon Hall'
+  text.textContent = texts[lang]
+  play.textContent = audio.paused ? (ko ? '설명 듣기' : 'Listen') : (ko ? '멈춤' : 'Stop')
+  $('lang').textContent = ko ? 'English' : '한국어'
+}
+play.onclick = () => {
+  if (!audio.paused) { audio.pause(); return }
+  audio.src = `public/geunjeongjeon-${lang}.mp3`
+  audio.play()
+}
+audio.onplay = audio.onpause = show
+$('lang').onclick = () => { audio.pause(); lang = lang === 'ko' ? 'en' : 'ko'; show() }
+
+function resize() {
+  camera.aspect = innerWidth / innerHeight
+  camera.updateProjectionMatrix()
+  renderer.setSize(innerWidth, innerHeight)
+}
+addEventListener('resize', resize)
+resize()
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera) })
+</script>
+</html>
