@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ko">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>경복궁 (웹 시험판)</title>
 <style>
   html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif}
@@ -12,22 +12,43 @@
   option{color:#000}
   #note{margin:10px 0 0;font-size:12px;opacity:.7}
   [hidden]{display:none}
+  canvas{display:block}
+  #fold{display:none}
+  /* phones: the panel is a full-width sheet at the bottom that can be folded away */
+  @media (max-width:700px), (max-height:500px){
+    #panel{left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));bottom:max(8px,env(safe-area-inset-bottom));max-width:440px;padding:10px 12px}
+    h1{font-size:16px;margin-right:56px}
+    #text{max-height:22vh;overflow:auto;font-size:13px}
+    button,select{min-height:40px}
+    select{max-width:48%;-webkit-appearance:none;appearance:none;padding-right:30px;vertical-align:middle;
+      background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23f3efe6'/%3E%3C/svg%3E") no-repeat right 10px center}
+    button{vertical-align:middle}
+    #note{margin-top:6px;font-size:11px}
+    #fold{display:block;position:absolute;top:6px;right:4px;min-height:32px;border:0;font-size:12px}
+    #panel.folded #text,#panel.folded #note{display:none}
+  }
 </style>
 <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","three/addons/":"./vendor/three/addons/"}}</script>
 <div id="panel">
+  <button id="fold">접기</button>
   <h1 id="title">경복궁</h1>
   <p id="text">불러오는 중…</p>
   <select id="place" aria-label="장소" disabled></select><button id="play" hidden>설명 듣기</button><button id="lang">English</button>
-  <p id="note">드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동<br>색은 원본을 흉내 낸 임시 색입니다. 음성은 AI 합성 음성입니다.<br>지도 자료 © OpenStreetMap contributors</p>
+  <p id="note"><span id="help">드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동</span><br>색은 원본을 흉내 낸 임시 색입니다. 음성은 AI 합성 음성입니다.<br>지도 자료 © OpenStreetMap contributors</p>
 </div>
 <script type="module">
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 
+// Phones and tablets get the lighter model without shadows. ?model=pc or ?model=mobile overrides.
+const forced = new URLSearchParams(location.search).get('model')
+const touch = matchMedia('(pointer: coarse)').matches
+const light = forced ? forced === 'mobile' : touch
+
 const renderer = new THREE.WebGLRenderer({ antialias: true })
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
-renderer.shadowMap.enabled = true
+renderer.setPixelRatio(Math.min(devicePixelRatio, light ? 1.5 : 2))
+renderer.shadowMap.enabled = !light
 renderer.shadowMap.autoUpdate = false   // redrawn only when the view moves to another area
 renderer.toneMapping = THREE.ACESFilmicToneMapping
 document.body.append(renderer.domElement)
@@ -53,6 +74,7 @@ scene.add(sun, sun.target)
 
 let dirty = true, shadowAt = null
 function updateShadow() {
+  if (light) return
   const extent = THREE.MathUtils.clamp(controls.getDistance(), 80, 500)
   if (shadowAt && shadowAt.target.distanceTo(controls.target) < extent / 4 && Math.abs(extent / shadowAt.extent - 1) < 0.3) return
   shadowAt = { target: controls.target.clone(), extent }
@@ -75,6 +97,10 @@ function show() {
   play.hidden = !place
   play.textContent = audio.paused ? (ko ? '설명 듣기' : 'Listen') : (ko ? '멈춤' : 'Stop')
   $('lang').textContent = ko ? 'English' : '한국어'
+  $('fold').textContent = $('panel').classList.contains('folded') ? (ko ? '펼치기' : 'More') : (ko ? '접기' : 'Less')
+  $('help').textContent = touch
+    ? (ko ? '한 손가락: 돌려보기 · 두 손가락: 확대와 이동' : 'One finger: look around · Two fingers: zoom and move')
+    : (ko ? '드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동' : 'Drag: look around · Wheel: zoom · Right drag: move')
   select.replaceChildren(new Option(ko ? '궁 전체' : 'Whole palace', ''), ...places.map((p, i) => new Option(p[lang], i)))
   select.value = place ? places.indexOf(place) : ''
 }
@@ -83,18 +109,24 @@ function go() {
   const place = places[select.value]
   if (!place) {
     controls.target.set(0, 0, 0)
-    camera.position.set(-520, 330, 330)
+    camera.position.set(-520, 330, 330).multiplyScalar(fit())
   } else {
     const [x, z] = place.target, [fx, fz] = place.from
     const away = new THREE.Vector3(fx - x, 0, fz - z)
-    const distance = THREE.MathUtils.clamp(away.length(), 55, 110)
+    // chimneys are small and stand between buildings: look from close by and from higher up
+    const small = place.ko.includes('굴뚝')
+    const distance = small ? 30 : THREE.MathUtils.clamp(away.length(), 55, 110) * fit()
     controls.target.set(x, 5, z)
-    camera.position.copy(controls.target).add(away.normalize().multiplyScalar(distance)).setY(5 + distance * 0.45)
+    camera.position.copy(controls.target).add(away.normalize().multiplyScalar(distance)).setY(5 + distance * (small ? 0.9 : 0.45))
   }
   controls.update()
   dirty = true
 }
 
+// an upright screen is narrow, so step back to keep the same width in view
+function fit() { return THREE.MathUtils.clamp(1 / camera.aspect, 1, 1.7) }
+
+$('fold').onclick = () => { $('panel').classList.toggle('folded'); show() }
 select.onchange = () => { audio.pause(); show(); go() }
 play.onclick = () => {
   if (!audio.paused) { audio.pause(); return }
@@ -122,13 +154,19 @@ renderer.setAnimationLoop(() => {
 
 try {
   places = await (await fetch('public/places.json')).json()
-  const response = await fetch('public/palace.glb.gz')
+  const response = await fetch(`public/palace${light ? '-mobile' : ''}.glb.gz`)
   if (!response.ok) throw new Error(`${response.status} ${response.url}`)
   const data = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
   const { scene: model } = await new GLTFLoader().parseAsync(data, '')
   model.traverse(o => {
     if (!o.isMesh) return
     o.castShadow = o.receiveShadow = true
+    if (light) {
+      // phones run short of memory: drop the JavaScript copy of each buffer once the GPU has it
+      if (o.isInstancedMesh) o.computeBoundingSphere()
+      o.geometry.computeBoundingSphere()
+      for (const a of [o.geometry.index, ...Object.values(o.geometry.attributes)]) (a.data ?? a).onUpload(function () { this.array = null })
+    }
     if (o.material.map) o.material.map.anisotropy = renderer.capabilities.getMaxAnisotropy()
   })
   scene.add(model)

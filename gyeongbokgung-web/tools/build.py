@@ -28,8 +28,13 @@ COLOR={'M_Granite':'b9b3a6','M_Stone':'a8a296','M_Pavers':'9d968a','M_Bronze':'5
  'M_LampStone':'a8a296','M_LampWood':'6e4a2f','M_LampPaper':'f0e2b8'}
 METAL={'M_Gold','M_Bronze','M_Dragon'}
 CELL=20000          # cm; buildings are merged per cell and material so the browser can cull them
-TREE_KEEP=8         # keep every 8th leaf card of a near tree, enlarged to cover the same area
-FOREST_KEEP=4       # keep every 4th mountain tree, enlarged
+# tree_keep: every n-th leaf card of a near tree is kept and enlarged to cover the same area
+# forest_keep/forest_scale: every n-th mountain tree is kept and enlarged
+# cluster: corners closer than this many metres are merged in untextured parts (0 = keep the original shape)
+PROFILES={
+ 'palace':       dict(tree_keep=8, forest_keep=4, forest_scale=[1.6,1.25,1.6], texture=1024, cluster=0,    trunk=0,   terrain=0),
+ 'palace-mobile':dict(tree_keep=24,forest_keep=12,forest_scale=[2.6,1.4,2.6],  texture=512,  cluster=0.22, trunk=0.35,terrain=60),
+}
 
 t=toc.load(str(game/'Paks/Gyeongbokgung-Windows.utoc'))
 files={p.split('Content/')[-1]:i for p,i in t['files'].items()}
@@ -62,8 +67,8 @@ def load(name):
         cache[name]=parts
     return cache[name]
 
-def texture(material):
-    """JPEG bytes of the material's texture (at most 1024 px wide or high), or None."""
+def texture(material,limit):
+    """JPEG bytes of the material's texture (at most limit px wide or high), or None."""
     d=(tmp/f'Palace/Materials/{material}.uasset').read_bytes()
     refs=[x.split('/')[-1] for x in mesh.names(d,struct.unpack_from('<IIIIIIiiiiiii',d,0)[12]) if '/T_' in x]
     if not refs: return None
@@ -83,132 +88,154 @@ def texture(material):
     else:
         (tmp/'t.raw').write_bytes(data)
         source=['-f','rawvideo','-pixel_format','bgra','-video_size',f'{w}x{h}','-i',str(tmp/'t.raw')]
-    subprocess.run(['ffmpeg','-v','error','-y',*source,'-vf',"scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease",
+    subprocess.run(['ffmpeg','-v','error','-y',*source,'-vf',f"scale='min({limit},iw)':'min({limit},ih)':force_original_aspect_ratio=decrease",
                     '-q:v','3',str(tmp/'t.jpg')],check=True)
     return (tmp/'t.jpg').read_bytes()
 
-g={'asset':{'version':'2.0'},'extensionsUsed':['KHR_mesh_quantization','EXT_mesh_gpu_instancing'],
-   'extensionsRequired':['KHR_mesh_quantization','EXT_mesh_gpu_instancing'],'scene':0,'scenes':[{'nodes':[]}],
-   'nodes':[],'meshes':[],'materials':[],'accessors':[],'bufferViews':[],'buffers':[{}],'textures':[],'images':[],'samplers':[{}]}
-buf=bytearray()
-def view(raw,stride=None):
-    buf.extend(b'\0'*(-len(buf)%4))
-    g['bufferViews'].append({'buffer':0,'byteOffset':len(buf),'byteLength':len(raw),**({'byteStride':stride} if stride else {})})
-    buf.extend(raw); return len(g['bufferViews'])-1
-def accessor(a,kind,ctype,bounds=False,stride=None):
-    x={'bufferView':view(a.tobytes(),stride),'componentType':ctype,'count':len(a),'type':kind}
-    if bounds: x.update(min=a.min(0)[:3].tolist(),max=a.max(0)[:3].tolist())
-    g['accessors'].append(x); return len(g['accessors'])-1
-def indices(tri):
-    small=tri.max()<65535
-    return accessor(tri.reshape(-1).astype('<u2' if small else '<u4'),'SCALAR',5123 if small else 5125)
-
-material_ids={}; textured=set()
-def material(name):
-    if name not in material_ids:
-        pbr={'metallicFactor':0.7 if name in METAL else 0,'roughnessFactor':0.45 if name in METAL else 0.9}
-        jpg=texture(name)
-        if jpg:
-            g['images'].append({'bufferView':view(jpg),'mimeType':'image/jpeg'})
-            g['textures'].append({'source':len(g['images'])-1,'sampler':0}); pbr['baseColorTexture']={'index':len(g['textures'])-1}
-            textured.add(name)
-        else:
-            c=COLOR[name]   # a new material must get a colour rather than render in a default one
-            pbr['baseColorFactor']=[(int(c[i:i+2],16)/255)**2.2 for i in (0,2,4)]+[1]
-        g['materials'].append({'name':name,'pbrMetallicRoughness':pbr,'doubleSided':True})
-        material_ids[name]=len(g['materials'])-1
-    return material_ids[name]
-def node(**n):
-    g['nodes'].append(n); g['scenes'][0]['nodes'].append(len(g['nodes'])-1)
 def to_gltf(p): return p[:,[0,2,1]]*0.01     # UE: cm, left handed, Z up -> glTF: m, right handed, Y up
 
-print('placing',len(buildings),'buildings',flush=True)
-groups={}
-for name,location,yaw in buildings:
-    c,s=np.cos(np.radians(yaw)),np.sin(np.radians(yaw))
-    rotation=np.array([[c,s,0],[-s,c,0],[0,0,1]])   # row vectors
-    parts=load(name)
-    everything=np.concatenate([p for _,p,_,_ in parts])
-    centre=(everything.min(0)+everything.max(0))/2@rotation+location
-    cell=tuple((centre[:2]//CELL).astype(int))
-    for mat,pos,uv,tri in parts:
-        groups.setdefault((cell,mat),[]).append((pos@rotation+location,uv,tri))
-
-triangles=0
-for (cell,mat),chunks in sorted(groups.items()):
-    m=material(mat); base=0; tris=[]
-    for p,_,tri in chunks: tris.append(tri+base); base+=len(p)
-    pos=to_gltf(np.concatenate([c[0] for c in chunks])); tri=np.concatenate(tris)
-    # 16-bit positions relative to the group; no normals (the page shades flat), so equal corners can be welded
-    centre=(pos.min(0)+pos.max(0))/2; step=max((pos.max(0)-pos.min(0)).max()/2/32767,1e-6)
-    q=np.round((pos-centre)/step).astype('<i2')
-    key=q.astype('f8')
-    if mat in textured:
-        uv=np.concatenate([c[1] for c in chunks]).astype('<f4'); key=np.hstack([key,uv])
-    _,first,remap=np.unique(key,axis=0,return_index=True,return_inverse=True)
-    tri=remap.reshape(-1)[tri]
+def cluster(pos,uv,tri,size):
+    """Vertex clustering: corners in the same size-metre box become one, collapsed and repeated faces go."""
+    _,remap=np.unique(np.floor(pos/size).astype('i8'),axis=0,return_inverse=True)
+    remap=remap.reshape(-1); count=np.bincount(remap)
+    merged=np.stack([np.bincount(remap,pos[:,k])/count for k in range(3)],1)
+    first=np.unique(remap,return_index=True)[1]
+    tri=remap[tri]
     tri=tri[(tri[:,0]!=tri[:,1])&(tri[:,1]!=tri[:,2])&(tri[:,0]!=tri[:,2])]
-    if not len(tri): continue
-    q4=np.zeros((len(first),4),'<i2'); q4[:,:3]=q[first]
-    attributes={'POSITION':accessor(q4,'VEC3',5122,True,8)}
-    if mat in textured: attributes['TEXCOORD_0']=accessor(uv[first],'VEC2',5126)
-    g['meshes'].append({'primitives':[{'attributes':attributes,'indices':indices(tri),'material':m}]})
-    node(mesh=len(g['meshes'])-1,translation=centre.tolist(),scale=[step]*3)
-    triangles+=len(tri)
+    tri=tri[np.unique(np.sort(tri,axis=1),axis=0,return_index=True)[1]]
+    if not len(tri): return merged[:0],uv[:0],tri
+    used,local=np.unique(tri,return_inverse=True)
+    return merged[used],uv[first][used],local.reshape(-1,3)
 
-def thin(mat,pos,uv,tri,keep):
-    """Keeps every keep-th leaf card (a pair of triangles) and scales it up about its centre."""
-    if keep==1 or not mat.startswith(('M_Leaf','M_Foliage')): return pos,uv,tri
-    cards=np.arange(len(tri)//2)[::keep]
-    corners=np.concatenate([tri[2*cards],tri[2*cards+1]],axis=1)          # cards x 6
-    p=pos[corners]; centre=p.mean(1,keepdims=True)
-    p=centre+(p-centre)*np.sqrt(keep)
-    return p.reshape(-1,3),uv[corners].reshape(-1,2),np.arange(corners.size).reshape(-1,3)
+def build(stem,profile):
+    g={'asset':{'version':'2.0'},'extensionsUsed':['KHR_mesh_quantization','EXT_mesh_gpu_instancing'],
+       'extensionsRequired':['KHR_mesh_quantization','EXT_mesh_gpu_instancing'],'scene':0,'scenes':[{'nodes':[]}],
+       'nodes':[],'meshes':[],'materials':[],'accessors':[],'bufferViews':[],'buffers':[{}],'textures':[],'images':[],'samplers':[{}]}
+    buf=bytearray()
+    def view(raw,stride=None):
+        buf.extend(b'\0'*(-len(buf)%4))
+        g['bufferViews'].append({'buffer':0,'byteOffset':len(buf),'byteLength':len(raw),**({'byteStride':stride} if stride else {})})
+        buf.extend(raw); return len(g['bufferViews'])-1
+    def accessor(a,kind,ctype,bounds=False,stride=None):
+        x={'bufferView':view(a.tobytes(),stride),'componentType':ctype,'count':len(a),'type':kind}
+        if bounds: x.update(min=a.min(0)[:3].tolist(),max=a.max(0)[:3].tolist())
+        g['accessors'].append(x); return len(g['accessors'])-1
+    def indices(tri):
+        small=tri.max()<65535
+        return accessor(tri.reshape(-1).astype('<u2' if small else '<u4'),'SCALAR',5123 if small else 5125)
 
-def quaternions(r):
-    """Rotation matrices (n x 3 x 3, column convention) -> glTF quaternions x,y,z,w."""
-    q=np.empty((len(r),4))
-    for i,m in enumerate(r):
-        k=np.array([[m[0,0]-m[1,1]-m[2,2],0,0,0],
-                    [m[0,1]+m[1,0],m[1,1]-m[0,0]-m[2,2],0,0],
-                    [m[0,2]+m[2,0],m[1,2]+m[2,1],m[2,2]-m[0,0]-m[1,1],0],
-                    [m[2,1]-m[1,2],m[0,2]-m[2,0],m[1,0]-m[0,1],m[0,0]+m[1,1]+m[2,2]]])/3
-        q[i]=np.linalg.eigh(k)[1][:,-1]
-    return q
+    material_ids={}; textured=set()
+    def material(name):
+        if name not in material_ids:
+            pbr={'metallicFactor':0.7 if name in METAL else 0,'roughnessFactor':0.45 if name in METAL else 0.9}
+            jpg=texture(name,profile['texture'])
+            if jpg:
+                g['images'].append({'bufferView':view(jpg),'mimeType':'image/jpeg'})
+                g['textures'].append({'source':len(g['images'])-1,'sampler':0}); pbr['baseColorTexture']={'index':len(g['textures'])-1}
+                textured.add(name)
+            else:
+                c=COLOR[name]   # a new material must get a colour rather than render in a default one
+                pbr['baseColorFactor']=[(int(c[i:i+2],16)/255)**2.2 for i in (0,2,4)]+[1]
+            g['materials'].append({'name':name,'pbrMetallicRoughness':pbr,'doubleSided':True})
+            material_ids[name]=len(g['materials'])-1
+        return material_ids[name]
+    def node(**n):
+        g['nodes'].append(n); g['scenes'][0]['nodes'].append(len(g['nodes'])-1)
+    print('placing',len(buildings),'buildings',flush=True)
+    groups={}
+    for name,location,yaw in buildings:
+        c,s=np.cos(np.radians(yaw)),np.sin(np.radians(yaw))
+        rotation=np.array([[c,s,0],[-s,c,0],[0,0,1]])   # row vectors
+        parts=load(name)
+        everything=np.concatenate([p for _,p,_,_ in parts])
+        centre=(everything.min(0)+everything.max(0))/2@rotation+location
+        cell=tuple((centre[:2]//CELL).astype(int))
+        for mat,pos,uv,tri in parts:
+            groups.setdefault((cell,mat),[]).append((pos@rotation+location,uv,tri))
 
-print('placing instances',flush=True)
-for name,matrices in instances:
-    forest=name.startswith('SM_Forest')
-    if forest: matrices=matrices[::FOREST_KEEP]
-    scale=np.linalg.norm(matrices[:,:3,:3],axis=2)
-    rotation=(matrices[:,:3,:3]/scale[:,:,None]).transpose(0,2,1)
-    assert np.all(np.linalg.det(rotation)>0.99),name
-    swap=[0,2,1]
-    rotation=rotation[:,swap][:,:,swap]; scale=scale[:,swap]; translation=to_gltf(matrices[:,3,:3])
-    if forest: scale=scale*[1.6,1.25,1.6]
-    prims=[]
-    for mat,pos,uv,tri in load(name):
-        m=material(mat)
-        p,u,tr=thin(mat,pos,uv,tri,1 if forest or name=='SM_Lantern' else TREE_KEEP)
-        attributes={'POSITION':accessor(to_gltf(p).astype('<f4'),'VEC3',5126,True)}
-        if mat in textured: attributes['TEXCOORD_0']=accessor(u.astype('<f4'),'VEC2',5126)
-        prims.append({'attributes':attributes,'indices':indices(tr),'material':m})
-    cell=(translation[:,[0,2]]//(1500 if forest else 200)).astype(int)
-    for c in np.unique(cell,axis=0):
-        pick=(cell==c).all(1)
-        g['meshes'].append({'primitives':prims})
-        node(mesh=len(g['meshes'])-1,extensions={'EXT_mesh_gpu_instancing':{'attributes':{
-            'TRANSLATION':accessor(translation[pick].astype('<f4'),'VEC3',5126),
-            'ROTATION':accessor(quaternions(rotation[pick]).astype('<f4'),'VEC4',5126),
-            'SCALE':accessor(scale[pick].astype('<f4'),'VEC3',5126)}}})
-        triangles+=sum(g['accessors'][p['indices']]['count']//3 for p in prims)*int(pick.sum())
+    triangles=0
+    for (cell,mat),chunks in sorted(groups.items()):
+        m=material(mat); base=0; tris=[]
+        for p,_,tri in chunks: tris.append(tri+base); base+=len(p)
+        pos=to_gltf(np.concatenate([c[0] for c in chunks])); tri=np.concatenate(tris)
+        uvs=np.concatenate([c[1] for c in chunks])
+        size=profile['terrain'] if mat=='M_Terrain' else 0 if mat in textured or mat=='M_Ground' else profile['cluster']
+        if size: pos,uvs,tri=cluster(pos,uvs,tri,size)
+        if not len(tri): continue
+        # 16-bit positions relative to the group; no normals (the page shades flat), so equal corners can be welded
+        centre=(pos.min(0)+pos.max(0))/2; step=max((pos.max(0)-pos.min(0)).max()/2/32767,1e-6)
+        q=np.round((pos-centre)/step).astype('<i2')
+        key=q.astype('f8')
+        if mat in textured:
+            uv=uvs.astype('<f4'); key=np.hstack([key,uv])
+        _,first,remap=np.unique(key,axis=0,return_index=True,return_inverse=True)
+        tri=remap.reshape(-1)[tri]
+        tri=tri[(tri[:,0]!=tri[:,1])&(tri[:,1]!=tri[:,2])&(tri[:,0]!=tri[:,2])]
+        if not len(tri): continue
+        q4=np.zeros((len(first),4),'<i2'); q4[:,:3]=q[first]
+        attributes={'POSITION':accessor(q4,'VEC3',5122,True,8)}
+        if mat in textured: attributes['TEXCOORD_0']=accessor(uv[first],'VEC2',5126)
+        g['meshes'].append({'primitives':[{'attributes':attributes,'indices':indices(tri),'material':m}]})
+        node(mesh=len(g['meshes'])-1,translation=centre.tolist(),scale=[step]*3)
+        triangles+=len(tri)
 
-g['buffers'][0]['byteLength']=len(buf)
-j=json.dumps(g,separators=(',',':')).encode(); j+=b' '*(-len(j)%4); buf.extend(b'\0'*(-len(buf)%4))
-glb=struct.pack('<4sII',b'glTF',2,28+len(j)+len(buf))+struct.pack('<I4s',len(j),b'JSON')+j+struct.pack('<I4s',len(buf),b'BIN\0')+buf
-(out/'palace.glb.gz').write_bytes(gzip.compress(glb,6,mtime=0))
-print('glb MB',round(len(glb)/1e6,1),'gzip MB',round((out/'palace.glb.gz').stat().st_size/1e6,1),
-      'drawn triangles',triangles,'meshes',len(g['meshes']),'materials',len(g['materials']))
+    def thin(mat,pos,uv,tri,keep):
+        """Keeps every keep-th leaf card (a pair of triangles) and scales it up about its centre."""
+        if keep==1 or not mat.startswith(('M_Leaf','M_Foliage')): return pos,uv,tri
+        cards=np.arange(len(tri)//2)[::keep]
+        corners=np.concatenate([tri[2*cards],tri[2*cards+1]],axis=1)          # cards x 6
+        p=pos[corners]; centre=p.mean(1,keepdims=True)
+        p=centre+(p-centre)*np.sqrt(keep)
+        return p.reshape(-1,3),uv[corners].reshape(-1,2),np.arange(corners.size).reshape(-1,3)
+
+    def quaternions(r):
+        """Rotation matrices (n x 3 x 3, column convention) -> glTF quaternions x,y,z,w."""
+        q=np.empty((len(r),4))
+        for i,m in enumerate(r):
+            k=np.array([[m[0,0]-m[1,1]-m[2,2],0,0,0],
+                        [m[0,1]+m[1,0],m[1,1]-m[0,0]-m[2,2],0,0],
+                        [m[0,2]+m[2,0],m[1,2]+m[2,1],m[2,2]-m[0,0]-m[1,1],0],
+                        [m[2,1]-m[1,2],m[0,2]-m[2,0],m[1,0]-m[0,1],m[0,0]+m[1,1]+m[2,2]]])/3
+            q[i]=np.linalg.eigh(k)[1][:,-1]
+        return q
+
+    print('placing instances',flush=True)
+    for name,matrices in instances:
+        forest=name.startswith('SM_Forest')
+        if forest: matrices=matrices[::profile['forest_keep']]
+        scale=np.linalg.norm(matrices[:,:3,:3],axis=2)
+        rotation=(matrices[:,:3,:3]/scale[:,:,None]).transpose(0,2,1)
+        assert np.all(np.linalg.det(rotation)>0.99),name
+        swap=[0,2,1]
+        rotation=rotation[:,swap][:,:,swap]; scale=scale[:,swap]; translation=to_gltf(matrices[:,3,:3])
+        if forest: scale=scale*profile['forest_scale']
+        prims=[]
+        for mat,pos,uv,tri in load(name):
+            m=material(mat)
+            p,u,tr=thin(mat,pos,uv,tri,1 if forest or name=='SM_Lantern' else profile['tree_keep'])
+            p=to_gltf(p)
+            if profile['trunk'] and mat.startswith('M_Bark'): p,u,tr=cluster(p,u,tr,profile['trunk'])
+            attributes={'POSITION':accessor(p.astype('<f4'),'VEC3',5126,True)}
+            if mat in textured: attributes['TEXCOORD_0']=accessor(u.astype('<f4'),'VEC2',5126)
+            prims.append({'attributes':attributes,'indices':indices(tr),'material':m})
+        cell=(translation[:,[0,2]]//(1500 if forest else 200)).astype(int)
+        for c in np.unique(cell,axis=0):
+            pick=(cell==c).all(1)
+            g['meshes'].append({'primitives':prims})
+            node(mesh=len(g['meshes'])-1,extensions={'EXT_mesh_gpu_instancing':{'attributes':{
+                'TRANSLATION':accessor(translation[pick].astype('<f4'),'VEC3',5126),
+                'ROTATION':accessor(quaternions(rotation[pick]).astype('<f4'),'VEC4',5126),
+                'SCALE':accessor(scale[pick].astype('<f4'),'VEC3',5126)}}})
+            triangles+=sum(g['accessors'][p['indices']]['count']//3 for p in prims)*int(pick.sum())
+
+    g['buffers'][0]['byteLength']=len(buf)
+    j=json.dumps(g,separators=(',',':')).encode(); j+=b' '*(-len(j)%4); buf.extend(b'\0'*(-len(buf)%4))
+    glb=struct.pack('<4sII',b'glTF',2,28+len(j)+len(buf))+struct.pack('<I4s',len(j),b'JSON')+j+struct.pack('<I4s',len(buf),b'BIN\0')+buf
+    (out/f'{stem}.glb.gz').write_bytes(gzip.compress(glb,6,mtime=0))
+    print(stem,'glb MB',round(len(glb)/1e6,1),'gzip MB',round((out/f'{stem}.glb.gz').stat().st_size/1e6,1),
+          'drawn triangles',triangles,'meshes',len(g['meshes']),'materials',len(g['materials']))
+
+for stem,profile in PROFILES.items(): build(stem,profile)
 
 print('voices',flush=True)
 data=game/'Data'

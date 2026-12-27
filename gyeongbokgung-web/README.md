@@ -17,7 +17,9 @@ python3 tools/build.py ../Gyeongbokgung
 python3 -m http.server 8766
 ```
 
-브라우저에서 http://localhost:8766 을 엽니다. 처음에 약 53MB를 받습니다.
+브라우저에서 http://localhost:8766 을 엽니다.
+
+터치 기기는 가벼운 모델(약 18MB, 그림자 없음)을, 그 밖에는 원래 모델(약 53MB)을 받습니다. 주소 뒤에 `?model=pc` 또는 `?model=mobile`을 붙이면 바꿀 수 있습니다.
 
 ## 용량을 줄이려고 바꾼 것
 
@@ -26,6 +28,8 @@ python3 -m http.server 8766
 - 가까운 나무는 잎 카드를 8장 중 1장만 남기고 키웠습니다.
 - 산의 나무는 4그루 중 1그루만 남기고 키웠습니다.
 - 텍스처는 긴 변 1024px 이하 JPEG입니다.
+
+모바일용은 여기에 더해 22cm보다 가까운 꼭짓점을 합치고, 나무와 잎을 더 솎고, 텍스처를 512px 이하로 줄였습니다. 값은 `tools/build.py`의 `PROFILES`에 있습니다.
 
 ## 한계
 
