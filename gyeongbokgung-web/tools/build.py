@@ -32,8 +32,8 @@ CELL=20000          # cm; buildings are merged per cell and material so the brow
 # forest_keep/forest_scale: every n-th mountain tree is kept and enlarged
 # cluster: corners closer than this many metres are merged in untextured parts (0 = keep the original shape)
 PROFILES={
- 'palace':       dict(tree_keep=8, forest_keep=4, forest_scale=[1.6,1.25,1.6], texture=1024, cluster=0,    trunk=0,   terrain=0),
- 'palace-mobile':dict(tree_keep=24,forest_keep=12,forest_scale=[2.6,1.4,2.6],  texture=512,  cluster=0.22, trunk=0.35,terrain=60),
+ 'palace':       dict(tree_keep=8, forest_keep=4, forest_scale=[1.6,1.25,1.6], texture=1024, ground=4096, cluster=0,    trunk=0,   terrain=0),
+ 'palace-mobile':dict(tree_keep=24,forest_keep=12,forest_scale=[2.6,1.4,2.6],  texture=512,  ground=2048, cluster=0.22, trunk=0.35,terrain=60),
 }
 
 t=toc.load(str(game/'Paks/Gyeongbokgung-Windows.utoc'))
@@ -56,14 +56,15 @@ def load(name):
     if name not in cache:
         d=(tmp/f'Palace/Meshes/{name}.uasset').read_bytes()
         pos,nrm,uv,_,idx,secs=mesh.lod(d); slots=mesh.materials(d); parts=[]
-        uv=uv*[1,-1]+[0,1]   # textures come out upside down with the stored V, so flip it
         for slot,first,count in secs:
             tri=idx[first:first+count].reshape(-1,3)
             a,b,c=(pos[tri[:,k]].astype('f8') for k in range(3))
             # swapping Y and Z for glTF mirrors the mesh, so faces must wind against their UE normal
             if (np.cross(b-a,c-a)*nrm[tri[:,0]]).sum()>0: tri=tri[:,[0,2,1]]
             used,local=np.unique(tri,return_inverse=True)
-            parts.append((slots[slot],pos[used].astype('f8'),uv[used],local.reshape(-1,3)))
+            # textures come out upside down with the stored V, except the ground map (north at V=0)
+            flipped=uv[used] if slots[slot]=='M_Ground' else uv[used]*[1,-1]+[0,1]
+            parts.append((slots[slot],pos[used].astype('f8'),flipped,local.reshape(-1,3)))
         cache[name]=parts
     return cache[name]
 
@@ -128,7 +129,7 @@ def build(stem,profile):
     def material(name):
         if name not in material_ids:
             pbr={'metallicFactor':0.7 if name in METAL else 0,'roughnessFactor':0.45 if name in METAL else 0.9}
-            jpg=texture(name,profile['texture'])
+            jpg=texture(name,profile['ground' if name=='M_Ground' else 'texture'])
             if jpg:
                 g['images'].append({'bufferView':view(jpg),'mimeType':'image/jpeg'})
                 g['textures'].append({'source':len(g['images'])-1,'sampler':0}); pbr['baseColorTexture']={'index':len(g['textures'])-1}
@@ -180,12 +181,19 @@ def build(stem,profile):
         triangles+=len(tri)
 
     def thin(mat,pos,uv,tri,keep):
-        """Keeps every keep-th leaf card (a pair of triangles) and scales it up about its centre."""
+        """Keeps every keep-th leaf or needle and enlarges it so the crown covers about the same area."""
         if keep==1 or not mat.startswith(('M_Leaf','M_Foliage')): return pos,uv,tri
-        cards=np.arange(len(tri)//2)[::keep]
-        corners=np.concatenate([tri[2*cards],tri[2*cards+1]],axis=1)          # cards x 6
-        p=pos[corners]; centre=p.mean(1,keepdims=True)
-        p=centre+(p-centre)*np.sqrt(keep)
+        # broad leaves are cards of two triangles that share an edge; pine needles are single triangles
+        paired=len(tri)>1 and len(np.intersect1d(tri[0],tri[1]))==2
+        cards=np.arange(len(tri)//2 if paired else len(tri))[::keep]
+        corners=np.concatenate([tri[2*cards],tri[2*cards+1]],axis=1) if paired else tri[cards]
+        p=pos[corners]; centre=p.mean(1,keepdims=True); offset=p-centre
+        if paired: p=centre+offset*np.sqrt(keep)
+        else:       # a needle is thin, so widen it much more than it is lengthened
+            far=np.take_along_axis(offset,np.linalg.norm(offset,axis=2).argmax(1)[:,None,None],1)
+            axis=far/np.linalg.norm(far,axis=2,keepdims=True)
+            along=(offset*axis).sum(2,keepdims=True)*axis
+            p=centre+along*keep**0.3+(offset-along)*keep**0.7
         return p.reshape(-1,3),uv[corners].reshape(-1,2),np.arange(corners.size).reshape(-1,3)
 
     def quaternions(r):
