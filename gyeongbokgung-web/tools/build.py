@@ -8,25 +8,15 @@ import gzip,json,struct,subprocess,sys,tempfile
 from pathlib import Path
 import numpy as np
 sys.path.insert(0,str(Path(__file__).parent))
-import toc,mesh,level,binka
+import toc,mesh,level,binka,shaders
 
 game=Path(sys.argv[1])/'Gyeongbokgung/Content'
 out=Path(__file__).resolve().parent.parent/'public'; out.mkdir(exist_ok=True)
 tmp=Path(tempfile.mkdtemp())
 
-# Base colours are compiled into shaders in the cooked build, so these are hand-picked approximations.
-COLOR={'M_Granite':'b9b3a6','M_Stone':'a8a296','M_Pavers':'9d968a','M_Bronze':'5e4b32','M_Statue':'a39d90',
- 'M_Lacquer':'7a2a1c','M_Pillar':'8a3221','M_DCEdge':'d8d3bf','M_DCArm':'3c7a5e','M_DCGreen':'4f8f72',
- 'M_DCSoro':'2f6a78','M_DCRafterEnd':'d9b25a','M_DCBuyeon':'4a8a6a','M_Dancheong':'4f8f72','M_Tile':'3a3d40',
- 'M_TileEnd':'55585a','M_Roof':'404347','M_RidgeWhite':'d9d5cb','M_RidgeDark':'34373a','M_GableBrick':'8d6a52',
- 'M_WallBrick':'9a7b66','M_AmiBrick':'9c5f45','M_FloorBrick':'6f6a62','M_Wood':'6e4a2f','M_Maru':'80582f',
- 'M_PineWood':'9a7045','M_Lattice':'7d5a3a','M_Paper':'e6dfca','M_Jangpan':'c9a466','M_Plaster':'ddd8ca',
- 'M_Clay':'b08a66','M_Gold':'c9a13b','M_Cushion':'8c2430','M_Dragon':'b89540','M_City':'8f9499',
- 'M_Modern':'7d8085','M_Moss':'5d6b3a','M_Water':'3f6470','M_Hedge':'46602f','M_Foliage':'55713a',
- 'M_LeafBroad':'55712f','M_LeafPine':'2f4a2e','M_Pine':'2f4a2e','M_BarkGray':'6b5f52','M_BarkPine':'5a3f30',
- 'M_BarkRed':'8a4f36','M_Trunk':'5f4a38','M_Persimmon':'e07a1f','M_Petal':'e8a0b4','M_PetalW':'f2efe8',
- 'M_LampStone':'a8a296','M_LampWood':'6e4a2f','M_LampPaper':'f0e2b8'}
-METAL={'M_Gold','M_Bronze','M_Dragon'}
+# materials whose pattern is large enough that merging corners would visibly bend it
+EXACT={'M_AmiBrick','M_FloorBrick','M_GableBrick','M_Granite','M_Maru','M_Pavers','M_WallBrick','M_Wood',
+       'M_Stone','M_Modern','M_City','M_Lattice','M_Ground'}
 CELL=20000          # cm; buildings are merged per cell and material so the browser can cull them
 # tree_keep: every n-th leaf card of a near tree is kept and enlarged to cover the same area
 # forest_keep/forest_scale: every n-th mountain tree is kept and enlarged
@@ -38,17 +28,35 @@ PROFILES={
 
 t=toc.load(str(game/'Paks/Gyeongbokgung-Windows.utoc'))
 files={p.split('Content/')[-1]:i for p,i in t['files'].items()}
-def extract(wanted):
-    jobs=[]
-    for n in wanted:
-        off,ln=t['ol'][files[n]]; bs=t['bsize']
-        jobs.append({'out':str(tmp/n),'skip':off%bs,'len':ln,'blocks':t['blocks'][off//bs:(off+ln-1)//bs+1]})
+def run(jobs):
     (tmp/'jobs.json').write_text(json.dumps({'ucas':str(game/'Paks/Gyeongbokgung-Windows.ucas'),'jobs':jobs}))
     subprocess.run(['node',str(Path(__file__).with_name('ex.mjs')),str(tmp/'jobs.json')],check=True)
+def chunk(index,name):
+    off,ln=t['ol'][index]; bs=t['bsize']
+    return {'out':str(tmp/name),'skip':off%bs,'len':ln,'blocks':t['blocks'][off//bs:(off+ln-1)//bs+1]}
+def extract(wanted): run([chunk(files[n],n) for n in wanted])
+
+def material_shaders():
+    """GLSL per material, translated from the compiled shaders (chunk type 8: libraries, 9: code groups)."""
+    ids={i:cid for i,cid in enumerate(t['ids']) if cid[11] in (8,9)}
+    run([chunk(i,f'shaders/{cid.hex()}') for i,cid in ids.items()])
+    on_disk={cid.hex() for cid in ids.values()}
+    libraries=[(tmp/f'shaders/{cid.hex()}').read_bytes() for cid in ids.values() if cid[11]==8]
+    sizes={}
+    for data in libraries:
+        lib=shaders._library(data)
+        for gid,g in zip(lib['groupids'],lib['groups']): sizes[gid.hex()]=struct.unpack('<4I',g)[2]
+    run([{'src':str(tmp/f'shaders/{h}'),'out':str(tmp/f'shaders/{h}.raw'),'size':n} for h,n in sizes.items() if h in on_disk])
+    return shaders.translate(libraries,lambda gid:(tmp/f'shaders/{gid.hex()}.raw').read_bytes(),
+                             {p.stem:p.read_bytes() for p in (tmp/'Palace/Materials').glob('M_*.uasset')})
 
 print('extracting',flush=True)
 extract([n for n in files if n.startswith(('Palace/','Maps/Gyeongbokgung'))])
 buildings,instances=level.read(tmp/'Maps/Gyeongbokgung.umap')
+print('translating shaders',flush=True)
+glsl=material_shaders()
+patterned={n for n,code in glsl.items() if 'v2.' in code}     # these need the mesh's UVs
+(out/'materials.json').write_text(json.dumps(glsl,separators=(',',':')))
 
 cache={}
 def load(name):
@@ -62,9 +70,7 @@ def load(name):
             # swapping Y and Z for glTF mirrors the mesh, so faces must wind against their UE normal
             if (np.cross(b-a,c-a)*nrm[tri[:,0]]).sum()>0: tri=tri[:,[0,2,1]]
             used,local=np.unique(tri,return_inverse=True)
-            # textures come out upside down with the stored V, except the ground map (north at V=0)
-            flipped=uv[used] if slots[slot]=='M_Ground' else uv[used]*[1,-1]+[0,1]
-            parts.append((slots[slot],pos[used].astype('f8'),flipped,local.reshape(-1,3)))
+            parts.append((slots[slot],pos[used].astype('f8'),uv[used],local.reshape(-1,3)))
         cache[name]=parts
     return cache[name]
 
@@ -127,16 +133,14 @@ def build(stem,profile):
 
     material_ids={}; textured=set()
     def material(name):
+        """Colour, metalness and roughness come from materials.json; the glTF material carries only the texture."""
         if name not in material_ids:
-            pbr={'metallicFactor':0.7 if name in METAL else 0,'roughnessFactor':0.45 if name in METAL else 0.9}
+            pbr={'metallicFactor':0,'roughnessFactor':0.9}
             jpg=texture(name,profile['ground' if name=='M_Ground' else 'texture'])
             if jpg:
                 g['images'].append({'bufferView':view(jpg),'mimeType':'image/jpeg'})
                 g['textures'].append({'source':len(g['images'])-1,'sampler':0}); pbr['baseColorTexture']={'index':len(g['textures'])-1}
                 textured.add(name)
-            else:
-                c=COLOR[name]   # a new material must get a colour rather than render in a default one
-                pbr['baseColorFactor']=[(int(c[i:i+2],16)/255)**2.2 for i in (0,2,4)]+[1]
             g['materials'].append({'name':name,'pbrMetallicRoughness':pbr,'doubleSided':True})
             material_ids[name]=len(g['materials'])-1
         return material_ids[name]
@@ -160,14 +164,14 @@ def build(stem,profile):
         for p,_,tri in chunks: tris.append(tri+base); base+=len(p)
         pos=to_gltf(np.concatenate([c[0] for c in chunks])); tri=np.concatenate(tris)
         uvs=np.concatenate([c[1] for c in chunks])
-        size=profile['terrain'] if mat=='M_Terrain' else 0 if mat in textured or mat=='M_Ground' else profile['cluster']
+        size=profile['terrain'] if mat=='M_Terrain' else 0 if mat in EXACT or mat in textured else profile['cluster']
         if size: pos,uvs,tri=cluster(pos,uvs,tri,size)
         if not len(tri): continue
         # 16-bit positions relative to the group; no normals (the page shades flat), so equal corners can be welded
         centre=(pos.min(0)+pos.max(0))/2; step=max((pos.max(0)-pos.min(0)).max()/2/32767,1e-6)
         q=np.round((pos-centre)/step).astype('<i2')
         key=q.astype('f8')
-        if mat in textured:
+        if mat in patterned:
             uv=uvs.astype('<f4'); key=np.hstack([key,uv])
         _,first,remap=np.unique(key,axis=0,return_index=True,return_inverse=True)
         tri=remap.reshape(-1)[tri]
@@ -175,7 +179,7 @@ def build(stem,profile):
         if not len(tri): continue
         q4=np.zeros((len(first),4),'<i2'); q4[:,:3]=q[first]
         attributes={'POSITION':accessor(q4,'VEC3',5122,True,8)}
-        if mat in textured: attributes['TEXCOORD_0']=accessor(uv[first],'VEC2',5126)
+        if mat in patterned: attributes['TEXCOORD_0']=accessor(uv[first],'VEC2',5126)
         g['meshes'].append({'primitives':[{'attributes':attributes,'indices':indices(tri),'material':m}]})
         node(mesh=len(g['meshes'])-1,translation=centre.tolist(),scale=[step]*3)
         triangles+=len(tri)
@@ -224,7 +228,7 @@ def build(stem,profile):
             p=to_gltf(p)
             if profile['trunk'] and mat.startswith('M_Bark'): p,u,tr=cluster(p,u,tr,profile['trunk'])
             attributes={'POSITION':accessor(p.astype('<f4'),'VEC3',5126,True)}
-            if mat in textured: attributes['TEXCOORD_0']=accessor(u.astype('<f4'),'VEC2',5126)
+            if mat in patterned: attributes['TEXCOORD_0']=accessor(u.astype('<f4'),'VEC2',5126)
             prims.append({'attributes':attributes,'indices':indices(tr),'material':m})
         cell=(translation[:,[0,2]]//(1500 if forest else 200)).astype(int)
         for c in np.unique(cell,axis=0):
@@ -245,8 +249,16 @@ def build(stem,profile):
 
 for stem,profile in PROFILES.items(): build(stem,profile)
 
-print('voices',flush=True)
+def sound(stem,target,bitrate):
+    stem='Sounds/'+stem
+    extract([n for n in (stem+'.uasset',stem+'.ubulk') if n in files])
+    binka.decode(str(tmp/(stem+'.ubulk')),str(tmp/(stem+'.uasset')),str(tmp/'v.wav'))
+    subprocess.run(['ffmpeg','-v','error','-y','-i',str(tmp/'v.wav'),'-b:a',bitrate,str(out/target)],check=True)
+
+print('sounds',flush=True)
+sound('Wind_Loop','wind.mp3','96k'); sound('Insects_Loop','insects.mp3','96k')
 data=game/'Data'
+(out/'credits.txt').write_bytes((game.parent.parent/'CREDITS.txt').read_bytes())
 def read(n): return json.loads((data/n).read_text('utf-8-sig'))
 voice=read('voice.json'); english=read('english.json')['names']; stops=read('tour.json')['stops']
 places=[]
@@ -254,10 +266,7 @@ for i,(ko,v) in enumerate(voice.items()):
     stop=next(s for s in stops if s['ko']==ko and not s['quiet'])
     look=stop['look']; here=stop['path'][-2:]
     for lang in ('ko','en'):
-        stem='Sounds/Voice/'+v[lang]['file']
-        extract([stem+'.uasset',stem+'.ubulk'])
-        binka.decode(str(tmp/(stem+'.ubulk')),str(tmp/(stem+'.uasset')),str(tmp/'v.wav'))
-        subprocess.run(['ffmpeg','-v','error','-y','-i',str(tmp/'v.wav'),'-b:a','64k',str(out/f'voice-{i:02}-{lang}.mp3')],check=True)
+        sound('Voice/'+v[lang]['file'],f'voice-{i:02}-{lang}.mp3','64k')
     places.append({'ko':ko,'en':english.get(ko,ko),'text':{l:v[l]['text'] for l in ('ko','en')},
                    'target':[look[0]/100,look[1]/100],'from':[here[0]/100,here[1]/100]})
 (out/'places.json').write_text(json.dumps(places,ensure_ascii=False))

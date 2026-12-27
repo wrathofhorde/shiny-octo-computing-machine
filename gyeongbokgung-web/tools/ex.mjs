@@ -4,6 +4,11 @@ const { decompress } = await import(process.env.OOZ_WASM || 'ooz-wasm')
 const { ucas, jobs } = JSON.parse(fs.readFileSync(process.argv[2]))
 const fd = fs.openSync(ucas, 'r')
 for (const j of jobs) {
+  if (j.src) {   // one Oodle stream stored inside an already extracted chunk (grouped shader code)
+    const b = fs.readFileSync(j.src)
+    fs.writeFileSync(j.out, b.length === j.size ? b : Buffer.from(decompress(b, j.size)))
+    continue
+  }
   const parts = j.blocks.map(([offset, compressed, size, method]) => {
     const b = Buffer.alloc(compressed)
     fs.readSync(fd, b, 0, compressed, offset)

@@ -33,8 +33,8 @@
   <button id="fold">접기</button>
   <h1 id="title">경복궁</h1>
   <p id="text">불러오는 중…</p>
-  <select id="place" aria-label="장소" disabled></select><button id="play" hidden>설명 듣기</button><button id="lang">English</button>
-  <p id="note"><span id="help">드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동</span><br>색은 원본을 흉내 낸 임시 색입니다. 음성은 AI 합성 음성입니다.<br>지도 자료 © OpenStreetMap contributors</p>
+  <select id="place" aria-label="장소" disabled></select><button id="play" hidden>설명 듣기</button><button id="lang">English</button><button id="ambient" aria-pressed="false">소리 켜기</button>
+  <p id="note"><span id="help">드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동</span><br>색과 무늬는 원본 셰이더를 옮긴 것이고, 하늘과 조명은 비슷하게 만든 것입니다. 음성은 AI 합성 음성입니다.<br>지도 자료 © OpenStreetMap contributors · <a href="public/credits.txt" style="color:inherit">출처와 라이선스</a></p>
 </div>
 <script type="module">
 import * as THREE from 'three'
@@ -51,10 +51,10 @@ renderer.setPixelRatio(Math.min(devicePixelRatio, light ? 1.5 : 2))
 renderer.shadowMap.enabled = !light
 renderer.shadowMap.autoUpdate = false   // redrawn only when the view moves to another area
 renderer.toneMapping = THREE.ACESFilmicToneMapping
+renderer.toneMappingExposure = 0.78
 document.body.append(renderer.domElement)
 
 const scene = new THREE.Scene()
-scene.background = new THREE.Color(0xb9d3ea)
 scene.fog = new THREE.Fog(0xb9d3ea, 1200, 14000)
 const camera = new THREE.PerspectiveCamera(45, 1, 2, 30000)
 const controls = new OrbitControls(camera, renderer.domElement)
@@ -64,12 +64,48 @@ controls.maxPolarAngle = Math.PI * 0.49
 controls.minDistance = 10
 controls.maxDistance = 3000
 
-scene.add(new THREE.HemisphereLight(0xdfeeff, 0x8a7a66, 1.9))
+const sunDirection = new THREE.Vector3(-500, 600, 350).normalize()
+const sky = new THREE.Mesh(new THREE.SphereGeometry(20000, 48, 24), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, fog: false,
+  uniforms: { sunDirection: { value: sunDirection } },
+  vertexShader: `varying vec3 direction;
+    void main() { direction = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `varying vec3 direction; uniform vec3 sunDirection;
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    float noise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + 1.0), f.x), f.y); }
+    void main() {
+      vec3 d = normalize(direction);
+      float up = clamp(d.y, 0.0, 1.0);
+      vec3 colour = mix(vec3(0.50, 0.64, 0.80), vec3(0.11, 0.27, 0.62), pow(up, 0.55));
+      if (d.y > 0.0) {
+        vec2 p = d.xz / (d.y + 0.12) * 1.6;
+        float n = 0.0, a = 0.5;
+        for (int i = 0; i < 5; i++) { n += a * noise(p); p = p * 2.03 + 17.0; a *= 0.5; }
+        colour = mix(colour, vec3(0.92, 0.93, 0.95), smoothstep(0.5, 0.78, n) * smoothstep(0.0, 0.12, d.y));
+      }
+      colour += vec3(1.0, 0.85, 0.6) * pow(max(dot(d, sunDirection), 0.0), 600.0) * 4.0;
+      gl_FragColor = vec4(colour, 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+}))
+sky.renderOrder = -1
+sky.frustumCulled = false
+{
+  const around = new THREE.Scene()
+  around.add(sky)
+  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(around, 0, 1, 30000).texture
+  scene.environmentIntensity = 0.45
+  scene.add(sky)
+}
+scene.add(new THREE.HemisphereLight(0xdfeeff, 0x8a7a66, 1.3))
 const sun = new THREE.DirectionalLight(0xfff1dc, 2.6)
 sun.castShadow = true
 sun.shadow.mapSize.set(4096, 4096)
 sun.shadow.bias = -0.0005
 sun.shadow.normalBias = 0.3
+sun.position.copy(sunDirection)
 scene.add(sun, sun.target)
 
 let dirty = true, shadowAt = null
@@ -79,10 +115,34 @@ function updateShadow() {
   if (shadowAt && shadowAt.target.distanceTo(controls.target) < extent / 4 && Math.abs(extent / shadowAt.extent - 1) < 0.3) return
   shadowAt = { target: controls.target.clone(), extent }
   sun.target.position.copy(controls.target)
-  sun.position.copy(controls.target).add(new THREE.Vector3(-500, 600, 350))
+  sun.position.copy(controls.target).addScaledVector(sunDirection, 850)
   Object.assign(sun.shadow.camera, { left: -extent, right: extent, top: extent, bottom: -extent, near: 1, far: 2000 })
   sun.shadow.camera.updateProjectionMatrix()
   renderer.shadowMap.needsUpdate = true
+}
+
+// The original program draws colour, pattern, metalness and roughness in each material's shader.
+// public/materials.json holds those calculations translated to GLSL (tools/shaders.py).
+function useOriginalShader(material, code) {
+  material.defines = { ...material.defines, USE_UV: '' }
+  material.customProgramCacheKey = () => code      // identical calculations share one compiled program
+  material.onBeforeCompile = shader => {
+    shader.vertexShader = 'varying float vRnd;\n' + shader.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      #ifdef USE_INSTANCING
+        vRnd = fract(sin(dot(instanceMatrix[3].xz, vec2(12.9898, 78.233))) * 43758.5453);
+      #else
+        vRnd = 0.5;
+      #endif`)
+    shader.fragmentShader = 'varying float vRnd;\n' + shader.fragmentShader
+      .replace('void main() {', `vec3 o_col; float o_metal; float o_rough;
+        void originalSurface(vec4 v2, float rnd) {
+          ${code}
+        }
+        void main() {`)
+      .replace('#include <map_fragment>', 'originalSurface(vec4(vUv, 0.0, 0.0), vRnd);\n diffuseColor.rgb = o_col;')
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = o_rough;')
+      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = o_metal;')
+  }
 }
 
 const $ = id => document.getElementById(id)
@@ -98,6 +158,8 @@ function show() {
   play.textContent = audio.paused ? (ko ? '설명 듣기' : 'Listen') : (ko ? '멈춤' : 'Stop')
   $('lang').textContent = ko ? 'English' : '한국어'
   $('fold').textContent = $('panel').classList.contains('folded') ? (ko ? '펼치기' : 'More') : (ko ? '접기' : 'Less')
+  const sounding = $('ambient').getAttribute('aria-pressed') === 'true'
+  $('ambient').textContent = sounding ? (ko ? '소리 끄기' : 'Mute') : (ko ? '소리 켜기' : 'Sound')
   $('help').textContent = touch
     ? (ko ? '한 손가락: 돌려보기 · 두 손가락: 확대와 이동' : 'One finger: look around · Two fingers: zoom and move')
     : (ko ? '드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동' : 'Drag: look around · Wheel: zoom · Right drag: move')
@@ -114,10 +176,14 @@ function go() {
     const [x, z] = place.target, [fx, fz] = place.from
     const away = new THREE.Vector3(fx - x, 0, fz - z)
     // chimneys are small and stand between buildings: look from close by and from higher up
+    // (the ten longevity symbols are on one wall face, so look straight at that one)
+    const panel = place.ko.includes('십장생')
     const small = place.ko.includes('굴뚝')
-    const distance = small ? 30 : THREE.MathUtils.clamp(away.length(), 55, 110) * fit()
-    controls.target.set(x, 5, z)
-    camera.position.copy(controls.target).add(away.normalize().multiplyScalar(distance)).setY(5 + distance * (small ? 0.9 : 0.45))
+    const distance = panel ? 9 * fit() : small ? 30 : THREE.MathUtils.clamp(away.length(), 55, 110) * fit()
+    const height = panel ? 1.5 : 5
+    controls.target.set(x, height, z)
+    if (panel) controls.target.x = x - 0.8
+    camera.position.copy(controls.target).add(away.normalize().multiplyScalar(distance)).setY(height + distance * (panel ? 0.3 : small ? 0.9 : 0.45))
   }
   controls.update()
   dirty = true
@@ -134,6 +200,27 @@ play.onclick = () => {
   audio.play()
 }
 audio.onplay = audio.onpause = show
+let ambient = null
+$('ambient').onclick = async () => {
+  if (!ambient) {
+    ambient = new AudioContext()
+    for (const [name, volume] of [['wind', 0.5], ['insects', 0.25]]) {
+      fetch(`public/${name}.mp3`).then(r => r.arrayBuffer()).then(b => ambient.decodeAudioData(b)).then(buffer => {
+        const source = Object.assign(ambient.createBufferSource(), { buffer, loop: true })
+        const gain = ambient.createGain()
+        gain.gain.value = volume
+        source.connect(gain).connect(ambient.destination)
+        source.start()
+      })
+    }
+    $('ambient').setAttribute('aria-pressed', 'true')
+  } else {
+    const on = $('ambient').getAttribute('aria-pressed') !== 'true'
+    on ? ambient.resume() : ambient.suspend()
+    $('ambient').setAttribute('aria-pressed', on)
+  }
+  show()
+}
 $('lang').onclick = () => { audio.pause(); lang = lang === 'ko' ? 'en' : 'ko'; show() }
 
 function resize() {
@@ -148,6 +235,7 @@ go()
 renderer.setAnimationLoop(() => {
   if (!controls.update() && !dirty) return
   dirty = false
+  sky.position.copy(camera.position)
   updateShadow()
   renderer.render(scene, camera)
 })
@@ -156,6 +244,7 @@ try {
   places = await (await fetch('public/places.json')).json()
   const response = await fetch(`public/palace${light ? '-mobile' : ''}.glb.gz`)
   if (!response.ok) throw new Error(`${response.status} ${response.url}`)
+  const shaders = await (await fetch('public/materials.json')).json()
   const data = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
   const { scene: model } = await new GLTFLoader().parseAsync(data, '')
   model.traverse(o => {
@@ -167,6 +256,7 @@ try {
       o.geometry.computeBoundingSphere()
       for (const a of [o.geometry.index, ...Object.values(o.geometry.attributes)]) (a.data ?? a).onUpload(function () { this.array = null })
     }
+    useOriginalShader(o.material, shaders[o.material.name])
     if (o.material.map) o.material.map.anisotropy = renderer.capabilities.getMaxAnisotropy()
   })
   scene.add(model)
