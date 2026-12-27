@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>경복궁 (웹 시험판)</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif}
+  #panel{position:fixed;left:16px;bottom:16px;max-width:min(440px,calc(100% - 64px));padding:14px 16px;border-radius:10px;background:rgba(20,18,16,.78);color:#f3efe6;line-height:1.55;font-size:14px}
+  h1{margin:0 0 6px;font-size:18px}
+  p{margin:0 0 10px}
+  button,select{font:inherit;margin-right:6px;padding:4px 12px;border:1px solid #a89b80;border-radius:6px;background:transparent;color:inherit;cursor:pointer}
+  option{color:#000}
+  #note{margin:10px 0 0;font-size:12px;opacity:.7}
+  [hidden]{display:none}
+  canvas{display:block}
+  #fold{display:none}
+  /* phones: the panel is a full-width sheet at the bottom that can be folded away */
+  @media (max-width:700px), (max-height:500px){
+    #panel{left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));bottom:max(8px,env(safe-area-inset-bottom));max-width:440px;padding:10px 12px}
+    h1{font-size:16px;margin-right:56px}
+    #text{max-height:22vh;overflow:auto;font-size:13px}
+    button,select{min-height:40px}
+    select{max-width:48%;-webkit-appearance:none;appearance:none;padding-right:30px;vertical-align:middle;
+      background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23f3efe6'/%3E%3C/svg%3E") no-repeat right 10px center}
+    button{vertical-align:middle}
+    #note{margin-top:6px;font-size:11px}
+    #fold{display:block;position:absolute;top:6px;right:4px;min-height:32px;border:0;font-size:12px}
+    #panel.folded #text,#panel.folded #note{display:none}
+  }
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","three/addons/":"./vendor/three/addons/"}}</script>
+<div id="panel">
+  <button id="fold">접기</button>
+  <h1 id="title">경복궁</h1>
+  <p id="text">불러오는 중…</p>
+  <select id="place" aria-label="장소" disabled></select><button id="play" hidden>설명 듣기</button><button id="lang">English</button><button id="ambient" aria-pressed="false">소리 켜기</button>
+  <p id="note"><span id="help">드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동</span><br>색과 무늬는 원본 셰이더를 옮긴 것이고, 하늘과 조명은 비슷하게 만든 것입니다. 음성은 AI 합성 음성입니다.<br>지도 자료 © OpenStreetMap contributors · <a href="public/credits.txt" style="color:inherit">출처와 라이선스</a></p>
+</div>
+<script type="module">
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+
+// Phones and tablets get the lighter model without shadows. ?model=pc or ?model=mobile overrides.
+const forced = new URLSearchParams(location.search).get('model')
+const touch = matchMedia('(pointer: coarse)').matches
+const light = forced ? forced === 'mobile' : touch
+
+const renderer = new THREE.WebGLRenderer({ antialias: true })
+renderer.setPixelRatio(Math.min(devicePixelRatio, light ? 1.5 : 2))
+renderer.shadowMap.enabled = !light
+renderer.shadowMap.autoUpdate = false   // redrawn only when the view moves to another area
+renderer.toneMapping = THREE.ACESFilmicToneMapping
+renderer.toneMappingExposure = 0.78
+document.body.append(renderer.domElement)
+
+const scene = new THREE.Scene()
+scene.fog = new THREE.Fog(0xb9d3ea, 1200, 14000)
+const camera = new THREE.PerspectiveCamera(45, 1, 2, 30000)
+const controls = new OrbitControls(camera, renderer.domElement)
+controls.enableDamping = true
+controls.screenSpacePanning = false
+controls.maxPolarAngle = Math.PI * 0.49
+controls.minDistance = 10
+controls.maxDistance = 3000
+
+const sunDirection = new THREE.Vector3(-500, 600, 350).normalize()
+const sky = new THREE.Mesh(new THREE.SphereGeometry(20000, 48, 24), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, fog: false,
+  uniforms: { sunDirection: { value: sunDirection } },
+  vertexShader: `varying vec3 direction;
+    void main() { direction = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `varying vec3 direction; uniform vec3 sunDirection;
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    float noise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + 1.0), f.x), f.y); }
+    void main() {
+      vec3 d = normalize(direction);
+      float up = clamp(d.y, 0.0, 1.0);
+      vec3 colour = mix(vec3(0.50, 0.64, 0.80), vec3(0.11, 0.27, 0.62), pow(up, 0.55));
+      if (d.y > 0.0) {
+        vec2 p = d.xz / (d.y + 0.12) * 1.6;
+        float n = 0.0, a = 0.5;
+        for (int i = 0; i < 5; i++) { n += a * noise(p); p = p * 2.03 + 17.0; a *= 0.5; }
+        colour = mix(colour, vec3(0.92, 0.93, 0.95), smoothstep(0.5, 0.78, n) * smoothstep(0.0, 0.12, d.y));
+      }
+      colour += vec3(1.0, 0.85, 0.6) * pow(max(dot(d, sunDirection), 0.0), 600.0) * 4.0;
+      gl_FragColor = vec4(colour, 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+}))
+sky.renderOrder = -1
+sky.frustumCulled = false
+{
+  const around = new THREE.Scene()
+  around.add(sky)
+  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(around, 0, 1, 30000).texture
+  scene.environmentIntensity = 0.45
+  scene.add(sky)
+}
+scene.add(new THREE.HemisphereLight(0xdfeeff, 0x8a7a66, 1.3))
+const sun = new THREE.DirectionalLight(0xfff1dc, 2.6)
+sun.castShadow = true
+sun.shadow.mapSize.set(4096, 4096)
+sun.shadow.bias = -0.0005
+sun.shadow.normalBias = 0.3
+sun.position.copy(sunDirection)
+scene.add(sun, sun.target)
+
+let dirty = true, shadowAt = null
+function updateShadow() {
+  if (light) return
+  const extent = THREE.MathUtils.clamp(controls.getDistance(), 80, 500)
+  if (shadowAt && shadowAt.target.distanceTo(controls.target) < extent / 4 && Math.abs(extent / shadowAt.extent - 1) < 0.3) return
+  shadowAt = { target: controls.target.clone(), extent }
+  sun.target.position.copy(controls.target)
+  sun.position.copy(controls.target).addScaledVector(sunDirection, 850)
+  Object.assign(sun.shadow.camera, { left: -extent, right: extent, top: extent, bottom: -extent, near: 1, far: 2000 })
+  sun.shadow.camera.updateProjectionMatrix()
+  renderer.shadowMap.needsUpdate = true
+}
+
+// The original program draws colour, pattern, metalness and roughness in each material's shader.
+// public/materials.json holds those calculations translated to GLSL (tools/shaders.py).
+function useOriginalShader(material, code) {
+  material.defines = { ...material.defines, USE_UV: '' }
+  material.customProgramCacheKey = () => code      // identical calculations share one compiled program
+  material.onBeforeCompile = shader => {
+    shader.vertexShader = 'varying float vRnd;\n' + shader.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      #ifdef USE_INSTANCING
+        vRnd = fract(sin(dot(instanceMatrix[3].xz, vec2(12.9898, 78.233))) * 43758.5453);
+      #else
+        vRnd = 0.5;
+      #endif`)
+    shader.fragmentShader = 'varying float vRnd;\n' + shader.fragmentShader
+      .replace('void main() {', `vec3 o_col; float o_metal; float o_rough;
+        void originalSurface(vec4 v2, float rnd) {
+          ${code}
+        }
+        void main() {`)
+      .replace('#include <map_fragment>', 'originalSurface(vec4(vUv, 0.0, 0.0), vRnd);\n diffuseColor.rgb = o_col;')
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = o_rough;')
+      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = o_metal;')
+  }
+}
+
+const $ = id => document.getElementById(id)
+const text = $('text'), play = $('play'), select = $('place')
+const audio = new Audio()
+let places = [], lang = 'ko'
+
+function show() {
+  const ko = lang === 'ko', place = places[select.value]
+  $('title').textContent = place ? place[lang === 'ko' ? 'ko' : 'en'] : (ko ? '경복궁' : 'Gyeongbokgung Palace')
+  text.textContent = place ? place.text[lang] : (ko ? '장소를 고르면 그곳으로 이동합니다.' : 'Pick a place to go there.')
+  play.hidden = !place
+  play.textContent = audio.paused ? (ko ? '설명 듣기' : 'Listen') : (ko ? '멈춤' : 'Stop')
+  $('lang').textContent = ko ? 'English' : '한국어'
+  $('fold').textContent = $('panel').classList.contains('folded') ? (ko ? '펼치기' : 'More') : (ko ? '접기' : 'Less')
+  const sounding = $('ambient').getAttribute('aria-pressed') === 'true'
+  $('ambient').textContent = sounding ? (ko ? '소리 끄기' : 'Mute') : (ko ? '소리 켜기' : 'Sound')
+  $('help').textContent = touch
+    ? (ko ? '한 손가락: 돌려보기 · 두 손가락: 확대와 이동' : 'One finger: look around · Two fingers: zoom and move')
+    : (ko ? '드래그: 돌려보기 · 휠: 확대 · 오른쪽 드래그: 이동' : 'Drag: look around · Wheel: zoom · Right drag: move')
+  select.replaceChildren(new Option(ko ? '궁 전체' : 'Whole palace', ''), ...places.map((p, i) => new Option(p[lang], i)))
+  select.value = place ? places.indexOf(place) : ''
+}
+
+function go() {
+  const place = places[select.value]
+  if (!place) {
+    controls.target.set(0, 0, 0)
+    camera.position.set(-520, 330, 330).multiplyScalar(fit())
+  } else {
+    const [x, z] = place.target, [fx, fz] = place.from
+    const away = new THREE.Vector3(fx - x, 0, fz - z)
+    // chimneys are small and stand between buildings: look from close by and from higher up
+    // (the ten longevity symbols are on one wall face, so look straight at that one)
+    const panel = place.ko.includes('십장생')
+    const small = place.ko.includes('굴뚝')
+    const distance = panel ? 9 * fit() : small ? 30 : THREE.MathUtils.clamp(away.length(), 55, 110) * fit()
+    const height = panel ? 1.5 : 5
+    controls.target.set(x, height, z)
+    if (panel) controls.target.x = x - 0.8
+    camera.position.copy(controls.target).add(away.normalize().multiplyScalar(distance)).setY(height + distance * (panel ? 0.3 : small ? 0.9 : 0.45))
+  }
+  controls.update()
+  dirty = true
+}
+
+// an upright screen is narrow, so step back to keep the same width in view
+function fit() { return THREE.MathUtils.clamp(1 / camera.aspect, 1, 1.7) }
+
+$('fold').onclick = () => { $('panel').classList.toggle('folded'); show() }
+select.onchange = () => { audio.pause(); show(); go() }
+play.onclick = () => {
+  if (!audio.paused) { audio.pause(); return }
+  audio.src = `public/voice-${String(select.value).padStart(2, '0')}-${lang}.mp3`
+  audio.play()
+}
+audio.onplay = audio.onpause = show
+let ambient = null
+$('ambient').onclick = async () => {
+  if (!ambient) {
+    ambient = new AudioContext()
+    for (const [name, volume] of [['wind', 0.5], ['insects', 0.25]]) {
+      fetch(`public/${name}.mp3`).then(r => r.arrayBuffer()).then(b => ambient.decodeAudioData(b)).then(buffer => {
+        const source = Object.assign(ambient.createBufferSource(), { buffer, loop: true })
+        const gain = ambient.createGain()
+        gain.gain.value = volume
+        source.connect(gain).connect(ambient.destination)
+        source.start()
+      })
+    }
+    $('ambient').setAttribute('aria-pressed', 'true')
+  } else {
+    const on = $('ambient').getAttribute('aria-pressed') !== 'true'
+    on ? ambient.resume() : ambient.suspend()
+    $('ambient').setAttribute('aria-pressed', on)
+  }
+  show()
+}
+$('lang').onclick = () => { audio.pause(); lang = lang === 'ko' ? 'en' : 'ko'; show() }
+
+function resize() {
+  camera.aspect = innerWidth / innerHeight
+  camera.updateProjectionMatrix()
+  renderer.setSize(innerWidth, innerHeight)
+  dirty = true
+}
+addEventListener('resize', resize)
+resize()
+go()
+renderer.setAnimationLoop(() => {
+  if (!controls.update() && !dirty) return
+  dirty = false
+  sky.position.copy(camera.position)
+  updateShadow()
+  renderer.render(scene, camera)
+})
+
+try {
+  places = await (await fetch('public/places.json')).json()
+  const response = await fetch(`public/palace${light ? '-mobile' : ''}.glb.gz`)
+  if (!response.ok) throw new Error(`${response.status} ${response.url}`)
+  const shaders = await (await fetch('public/materials.json')).json()
+  const data = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+  const { scene: model } = await new GLTFLoader().parseAsync(data, '')
+  model.traverse(o => {
+    if (!o.isMesh) return
+    o.castShadow = o.receiveShadow = true
+    if (light) {
+      // phones run short of memory: drop the JavaScript copy of each buffer once the GPU has it
+      if (o.isInstancedMesh) o.computeBoundingSphere()
+      o.geometry.computeBoundingSphere()
+      for (const a of [o.geometry.index, ...Object.values(o.geometry.attributes)]) (a.data ?? a).onUpload(function () { this.array = null })
+    }
+    useOriginalShader(o.material, shaders[o.material.name])
+    if (o.material.map) o.material.map.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  })
+  scene.add(model)
+  select.disabled = false
+  show()
+  shadowAt = null
+  dirty = true
+  window.palace = { renderer, camera, controls, scene }   // for checking from the console
+} catch (error) {
+  text.textContent = '불러오지 못했습니다: ' + error.message
+}
+</script>
+</html>

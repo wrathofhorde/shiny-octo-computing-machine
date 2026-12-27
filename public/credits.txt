@@ -1,0 +1,51 @@
+﻿출처와 라이선스 / Credits and Licenses
+=======================================
+
+1. 지도 자료 / Map data
+   Map data © OpenStreetMap contributors
+   Available under the Open Database License (ODbL) 1.0
+   https://www.openstreetmap.org/copyright
+   https://opendatacommons.org/licenses/odbl/1-0/
+   건물, 담장, 연못, 다리, 길, 숲의 위치와 평면 윤곽에 썼고, 일부는 고쳐서 썼습니다.
+   Used, in part modified, for the positions and outlines of buildings, walls, ponds, bridges,
+   paths and woods.
+
+2. 지형 자료 / Terrain data
+   Mapzen Terrain Tiles (AWS Open Data), https://registry.opendata.aws/terrain-tiles/
+   Global GMTED2010 and SRTM terrain data courtesy of the U.S. Geological Survey.
+   Global ETOPO1 terrain data: U.S. National Oceanic and Atmospheric Administration.
+   궁 주변 산의 모양에 썼습니다. / Used for the mountains around the palace.
+
+3. 게임 엔진 / Game engine
+   Gyeongbokgung Walkthrough uses Unreal® Engine. Unreal® is a trademark or registered trademark
+   of Epic Games, Inc. in the United States of America and elsewhere.
+   Unreal® Engine, Copyright 1998 - 2026, Epic Games, Inc. All rights reserved.
+
+4. 안내 음성 / Guide voice
+   Qwen3-TTS-12Hz-1.7B-CustomVoice (Qwen team, Alibaba Cloud), Apache License 2.0
+   https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+   AI가 만든 합성 음성입니다. / The voices are synthetic speech made with AI.
+
+5. 건물 설명을 쓰며 참고한 자료 / References for the descriptions
+   국가유산청 「궁궐의 현판과 주련」 연재, 궁궐의 연표 (Korea Heritage Service)
+   한국민족문화대백과사전, 조선왕조실록사전, 한국학중앙연구원 위키 (Academy of Korean Studies)
+   서울시 미디어허브 (Seoul Media Hub)
+   위키백과 / Wikipedia, CC BY-SA 4.0, https://ko.wikipedia.org/wiki/경복궁
+   설명은 위 자료의 사실을 요약해 새로 쓴 것이며, 잘못이 있다면 만든 사람의 책임입니다.
+   The descriptions are newly written summaries. Any mistakes are the maker's own.
+
+6. 글꼴 / Fonts
+   화면 글자 / On-screen text: Roboto, Droid Sans, Noto Sans (엔진에 포함 / shipped with the engine)
+   현판과 꽃담의 글자는 Windows의 궁서체로 그린 그림이며, 글꼴 파일은 들어 있지 않습니다.
+   Signboard and wall lettering are pictures drawn with the Gungsuh font of Windows.
+   The font file itself is not included.
+
+7. 함께 들어 있는 프로그램 / Bundled software
+   Microsoft DirectX 12 Agility SDK, DirectML, MsQuic, ONNX Runtime, Visual C++ Redistributable,
+   NVIDIA Nsight Aftermath SDK (https://developer.nvidia.com/nsight-aftermath), oneTBB, libogg, libvorbis, FreeType
+   Portions of this software are copyright © The FreeType Project (http://www.freetype.org).
+   All rights reserved.
+   주요 라이선스 원문은 Licenses 폴더에 있습니다. / The main license texts are in the Licenses folder.
+
+건물 모델, 무늬, 발소리와 자연의 소리는 이 프로그램을 위해 새로 만든 것입니다.
+The building models, patterns, footsteps and nature sounds were made for this program.
