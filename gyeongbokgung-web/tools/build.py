@@ -8,7 +8,7 @@ import gzip,json,struct,subprocess,sys,tempfile
 from pathlib import Path
 import numpy as np
 sys.path.insert(0,str(Path(__file__).parent))
-import toc,mesh,level,binka,shaders
+import toc,mesh,level,binka,shaders,mobile
 
 game=Path(sys.argv[1])/'Gyeongbokgung/Content'
 out=Path(__file__).resolve().parent.parent/'public'; out.mkdir(exist_ok=True)
@@ -16,14 +16,15 @@ tmp=Path(tempfile.mkdtemp())
 
 # materials whose pattern is large enough that merging corners would visibly bend it
 EXACT={'M_AmiBrick','M_FloorBrick','M_GableBrick','M_Granite','M_Maru','M_Pavers','M_WallBrick','M_Wood',
-       'M_Stone','M_Modern','M_City','M_Lattice','M_Ground'}
+       'M_Stone','M_Modern','M_City','M_Lattice','M_Ground',
+       'M_RidgeWhite','M_RidgeDark'}     # thin ridge lines turn ragged when corners are merged
 CELL=20000          # cm; buildings are merged per cell and material so the browser can cull them
 # tree_keep: every n-th leaf card of a near tree is kept and enlarged to cover the same area
 # forest_keep/forest_scale: every n-th mountain tree is kept and enlarged
 # cluster: corners closer than this many metres are merged in untextured parts (0 = keep the original shape)
 PROFILES={
  'palace':       dict(tree_keep=8, forest_keep=4, forest_scale=[1.6,1.25,1.6], texture=1024, ground=4096, cluster=0,    trunk=0,   terrain=0),
- 'palace-mobile':dict(tree_keep=24,forest_keep=12,forest_scale=[2.6,1.4,2.6],  texture=512,  ground=2048, cluster=0.22, trunk=0.35,terrain=60),
+ 'palace-mobile':dict(tree_keep=24,forest_keep=12,forest_scale=[2.6,1.4,2.6],  texture=512,  ground=2048, cluster=0.22, trunk=0.35,terrain=60, light=True),
 }
 
 t=toc.load(str(game/'Paks/Gyeongbokgung-Windows.utoc'))
@@ -99,6 +100,19 @@ def texture(material,limit):
                     '-q:v','3',str(tmp/'t.jpg')],check=True)
     return (tmp/'t.jpg').read_bytes()
 
+def picture(path):
+    """A PNG as JPEG bytes."""
+    subprocess.run(['ffmpeg','-v','error','-y','-i',str(path),'-q:v','3',str(tmp/'b.jpg')],check=True)
+    return (tmp/'b.jpg').read_bytes()
+
+def phone_pictures():
+    """Repeating roof pictures, and a baked picture and four quads for every bracket set."""
+    print('baking bracket pictures',flush=True)
+    (tmp/'panel.jpg').write_bytes(texture('M_DCPanel',1024))
+    # only the full bracket sets; the shallow ones of two halls are small already and a panel cuts them off
+    full={n:load(n) for n,_,_ in buildings if 'Bracket' in n and any(m=='M_DCSoro' for m,*_ in load(n))}
+    return mobile.stripes(tmp),mobile.bake(full,tmp/'panel.jpg',tmp)
+
 def to_gltf(p): return p[:,[0,2,1]]*0.01     # UE: cm, left handed, Z up -> glTF: m, right handed, Y up
 
 def cluster(pos,uv,tri,size):
@@ -131,17 +145,27 @@ def build(stem,profile):
         small=tri.max()<65535
         return accessor(tri.reshape(-1).astype('<u2' if small else '<u4'),'SCALAR',5123 if small else 5125)
 
+    light=profile.get('light',False)
+    stripes,brackets=phone_pictures() if light else ({},{})
     material_ids={}; textured=set()
     def material(name):
         """Colour, metalness and roughness come from materials.json; the glTF material carries only the texture."""
+        def add(jpg):
+            g['images'].append({'bufferView':view(jpg),'mimeType':'image/jpeg'})
+            g['textures'].append({'source':len(g['images'])-1,'sampler':0}); return {'index':len(g['textures'])-1}
         if name not in material_ids:
-            pbr={'metallicFactor':0,'roughnessFactor':0.9}
-            jpg=texture(name,profile['ground' if name=='M_Ground' else 'texture'])
-            if jpg:
-                g['images'].append({'bufferView':view(jpg),'mimeType':'image/jpeg'})
-                g['textures'].append({'source':len(g['images'])-1,'sampler':0}); pbr['baseColorTexture']={'index':len(g['textures'])-1}
+            pbr={'metallicFactor':0,'roughnessFactor':0.9}; extra={}
+            if name in stripes:
+                colour,normal=stripes[name]; pbr['baseColorTexture']=add(colour); extra['normalTexture']=add(normal)
+                if name=='tiled_top': pbr['roughnessFactor']=0.62
                 textured.add(name)
-            g['materials'].append({'name':name,'pbrMetallicRoughness':pbr,'doubleSided':True})
+            elif name.startswith('baked_'):
+                pbr['baseColorTexture']=add(picture(brackets[name[6:]][3])); textured.add(name)
+                # the sloped panel faces downward, so lift it to match the real pieces
+                extra.update(emissiveTexture=pbr['baseColorTexture'],emissiveFactor=[0.5]*3)
+            jpg=None if name in textured else texture(name,profile['ground' if name=='M_Ground' else 'texture'])
+            if jpg: pbr['baseColorTexture']=add(jpg); textured.add(name)
+            g['materials'].append({'name':name,'pbrMetallicRoughness':pbr,'doubleSided':True,**extra})
             material_ids[name]=len(g['materials'])-1
         return material_ids[name]
     def node(**n):
@@ -152,6 +176,9 @@ def build(stem,profile):
         c,s=np.cos(np.radians(yaw)),np.sin(np.radians(yaw))
         rotation=np.array([[c,s,0],[-s,c,0],[0,0,1]])   # row vectors
         parts=load(name)
+        if light:
+            if name in brackets: p,u,tr,_=brackets[name]; parts=[('baked_'+name,p,u,tr)]
+            else: parts=mobile.simplify(parts)
         everything=np.concatenate([p for _,p,_,_ in parts])
         centre=(everything.min(0)+everything.max(0))/2@rotation+location
         cell=tuple((centre[:2]//CELL).astype(int))
@@ -171,7 +198,7 @@ def build(stem,profile):
         centre=(pos.min(0)+pos.max(0))/2; step=max((pos.max(0)-pos.min(0)).max()/2/32767,1e-6)
         q=np.round((pos-centre)/step).astype('<i2')
         key=q.astype('f8')
-        if mat in patterned:
+        if mat in patterned or mat in textured:
             uv=uvs.astype('<f4'); key=np.hstack([key,uv])
         _,first,remap=np.unique(key,axis=0,return_index=True,return_inverse=True)
         tri=remap.reshape(-1)[tri]
@@ -179,7 +206,7 @@ def build(stem,profile):
         if not len(tri): continue
         q4=np.zeros((len(first),4),'<i2'); q4[:,:3]=q[first]
         attributes={'POSITION':accessor(q4,'VEC3',5122,True,8)}
-        if mat in patterned: attributes['TEXCOORD_0']=accessor(uv[first],'VEC2',5126)
+        if mat in patterned or mat in textured: attributes['TEXCOORD_0']=accessor(uv[first],'VEC2',5126)
         g['meshes'].append({'primitives':[{'attributes':attributes,'indices':indices(tri),'material':m}]})
         node(mesh=len(g['meshes'])-1,translation=centre.tolist(),scale=[step]*3)
         triangles+=len(tri)

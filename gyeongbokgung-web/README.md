@@ -4,7 +4,7 @@ Windows용 「경복궁 둘러보기」(Unreal Engine 5.9)의 궁 전체를 꺼�
 
 ## 만들기
 
-`public/`의 모델과 음성은 저장소에 넣지 않습니다. 원본 프로그램 폴더에서 만듭니다. numpy, ffmpeg, Node가 필요합니다.
+`public/`의 모델과 음성은 저장소에 넣지 않습니다. 원본 프로그램 폴더에서 만듭니다. numpy, ffmpeg, Node, Blender가 필요합니다. Blender는 모바일용 공포 그림을 구울 때 씁니다(`render-queue`가 있으면 그 대기열로 돌립니다).
 
 ```bash
 npm install --prefix tools
@@ -19,7 +19,7 @@ python3 -m http.server 8766
 
 브라우저에서 http://localhost:8766 을 엽니다.
 
-터치 기기는 가벼운 모델(약 21MB, 그림자 없음)을, 그 밖에는 원래 모델(약 61MB)을 받습니다. 주소 뒤에 `?model=pc` 또는 `?model=mobile`을 붙이면 바꿀 수 있습니다.
+터치 기기는 가벼운 모델(약 18MB, 그림자 없음)을, 그 밖에는 원래 모델(약 61MB)을 받습니다. 주소 뒤에 `?model=pc` 또는 `?model=mobile`을 붙이면 바꿀 수 있습니다.
 
 ## 색과 무늬
 
@@ -34,6 +34,11 @@ python3 -m http.server 8766
 - 텍스처는 긴 변 1024px 이하 JPEG입니다.
 
 모바일용은 여기에 더해 22cm보다 가까운 꼭짓점을 합치고(돌, 벽돌처럼 무늬가 큰 재질은 제외), 나무와 잎을 더 솎고, 텍스처를 512px 이하로 줄였습니다. 값은 `tools/build.py`의 `PROFILES`에 있습니다.
+
+지붕과 공포도 모바일용에서는 다르게 만듭니다(`tools/mobile.py`).
+
+- 아래에 지붕 면이 있는 기와 골은 빼고, 그 면에 반복 무늬를 입힙니다.
+- 큰 전각의 공포는 벽마다 비스듬한 판 하나로 바꾸고, Blender로 구운 그림을 붙입니다(`tools/bake_brackets.py`). 강녕전과 교태전의 얕은 공포는 원래 형상 그대로 둡니다.
 
 ## 한계
 

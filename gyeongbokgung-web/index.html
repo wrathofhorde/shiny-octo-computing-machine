@@ -256,7 +256,8 @@ try {
       o.geometry.computeBoundingSphere()
       for (const a of [o.geometry.index, ...Object.values(o.geometry.attributes)]) (a.data ?? a).onUpload(function () { this.array = null })
     }
-    useOriginalShader(o.material, shaders[o.material.name])
+    // the phone model's repeating roof pictures and baked brackets carry their own colours
+    if (shaders[o.material.name]) useOriginalShader(o.material, shaders[o.material.name])
     if (o.material.map) o.material.map.anisotropy = renderer.capabilities.getMaxAnisotropy()
   })
   scene.add(model)
